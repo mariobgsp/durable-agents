@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { mkdir, readdir, rm } from "node:fs/promises";
+import { resolve } from "node:path";
 import { homedir } from "node:os";
+import { createKeyedSerializer, createListeners, readTextFile, writeTextFileAtomic } from "./store-utils.ts";
 import { agentTmpRoot, dataDir } from "./paths.ts";
 import { readConfig, updateConfig } from "./config.ts";
 import { models, resolveDefaultModel } from "./models.ts";
@@ -108,22 +108,8 @@ export const agentsDir = resolve(dataDir, "agents");
  * every open tab reads. The listener is deliberately only a notification; the fleet computes the new
  * snapshot from the files.
  */
-const listeners = new Set<() => void>();
-
-export function subscribeAgents(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
-function emitAgents(): void {
-  for (const listener of listeners) {
-    try {
-      listener();
-    } catch {
-      /* A broken listener must not fail a save. */
-    }
-  }
-}
+const { subscribe: subscribeAgents, emit: emitAgents } = createListeners();
+export { subscribeAgents };
 
 /** What a new agent gets: the same tool set pi ships with, including code mode. */
 export const DEFAULT_AGENT_TOOLS = ["read", "write", "edit", "bash", "terminal", "coding", "codemode", "discord", "sudo"] as const;
@@ -161,44 +147,17 @@ function dirOf(id: string): string {
   return resolve(agentsDir, id);
 }
 
-async function readText(path: string, fallback = ""): Promise<string> {
-  try {
-    return await readFile(path, "utf8");
-  } catch {
-    return fallback;
-  }
-}
-
-async function writeText(path: string, text: string): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  // One temp name per write. Two writers of the same file sharing `path + ".tmp"` race: the first rename
-  // consumes the temp file and the second fails with ENOENT, or the writes interleave and one body is lost.
-  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  await writeFile(tmp, text);
-  await rename(tmp, path);
-}
+const readText = readTextFile;
+const writeText = writeTextFileAtomic;
 
 /**
  * One queue per agent for memory writes. `appendMemory` reads the whole file, adds one line and writes it
  * back, so two concurrent `remember` calls would each write a body that lacks the other's note. Serialising
  * per agent makes that read-modify-write atomic; nothing else is serialised, so the fleet keeps running
- * in parallel.
+ * in parallel. Call sites use the 2-arg keyed form: `appendMemory` keys by agent id, the lesson
+ * writers by `"lessons:" + id`, so memory and lesson writes for one agent never block each other.
  */
-const memoryWrites = new Map<string, Promise<void>>();
-
-function queueMemoryWrite<T>(id: string, task: () => Promise<T>): Promise<T> {
-  const previous = memoryWrites.get(id) ?? Promise.resolve();
-  const next = previous.then(task, task);
-  const settled = next.then(
-    () => undefined,
-    () => undefined,
-  );
-  memoryWrites.set(id, settled);
-  void settled.then(() => {
-    if (memoryWrites.get(id) === settled) memoryWrites.delete(id);
-  });
-  return next;
-}
+const queueMemoryWrite = createKeyedSerializer();
 
 async function readRecord(id: string): Promise<AgentRecord | null> {
   const raw = await readText(resolve(dirOf(id), "agent.json"));
@@ -209,13 +168,15 @@ async function readRecord(id: string): Promise<AgentRecord | null> {
   } catch {
     return null;
   }
-  const fallback = await resolveDefaultModel();
+  // The two fallbacks are independent (model catalog vs config), so resolve them together.
+  // Started only after the early returns: a missing/corrupt record must not leave a floating promise.
+  const [fallback, defaultLevel] = await Promise.all([resolveDefaultModel(), defaultThinkingLevel()]);
   return {
     id: typeof parsed.id === "string" && parsed.id ? parsed.id : id,
     name: typeof parsed.name === "string" && parsed.name ? parsed.name : id,
     provider: typeof parsed.provider === "string" && parsed.provider ? parsed.provider : fallback.provider,
     modelId: typeof parsed.modelId === "string" && parsed.modelId ? parsed.modelId : fallback.modelId,
-    thinkingLevel: isThinkingLevel(parsed.thinkingLevel) ? parsed.thinkingLevel : await defaultThinkingLevel(),
+    thinkingLevel: isThinkingLevel(parsed.thinkingLevel) ? parsed.thinkingLevel : defaultLevel,
     tools: Array.isArray(parsed.tools) ? parsed.tools.filter((tool) => typeof tool === "string") : [],
     vision: parsed.vision === "off" ? "off" : "auto",
     responsibility: typeof parsed.responsibility === "string" ? parsed.responsibility : undefined,
@@ -263,24 +224,24 @@ export async function listAgents(): Promise<AgentRecord[]> {
   } catch {
     return [];
   }
-  const records: AgentRecord[] = [];
-  for (const name of names.toSorted()) {
-    const record = await readRecord(name);
-    if (record) records.push(record);
-  }
-  return records;
+  // Each record is its own directory, so read them together; Promise.all keeps the sorted order.
+  const sorted = names.toSorted();
+  return (await Promise.all(sorted.map((name) => readRecord(name)))).filter(
+    (record): record is AgentRecord => record !== null,
+  );
 }
 
 export async function readAgent(id: string): Promise<AgentFiles | null> {
   const record = await readRecord(id);
   if (!record) return null;
-  return {
-    record,
-    agentMd: await readText(resolve(dirOf(id), "AGENT.md")),
-    soulMd: await readText(resolve(dirOf(id), "SOUL.md")),
-    memoryMd: await readText(memoryPath(id)),
-    lessonsMd: await readText(lessonsPath(id)),
-  };
+  // Four files in one directory: independent reads, one await.
+  const [agentMd, soulMd, memoryMd, lessonsMd] = await Promise.all([
+    readText(resolve(dirOf(id), "AGENT.md")),
+    readText(resolve(dirOf(id), "SOUL.md")),
+    readText(memoryPath(id)),
+    readText(lessonsPath(id)),
+  ]);
+  return { record, agentMd, soulMd, memoryMd, lessonsMd };
 }
 
 export async function writeAgent(input: AgentInput): Promise<AgentFiles> {
@@ -344,18 +305,16 @@ export async function applyThinkingLevel(
   const targets = options.agentId
     ? (await readRecord(options.agentId)) ? [options.agentId] : []
     : (await listAgents()).map((agent) => agent.id);
-  const changed: string[] = [];
-  for (const id of targets) {
-    const record = await readRecord(id);
-    if (!record) continue;
-    if (record.thinkingLevel === level) {
-      changed.push(id);
-      continue;
-    }
-    await writeAgent({ ...record, id, thinkingLevel: level });
-    changed.push(id);
-  }
-  return { level, agents: changed };
+  const changed = await Promise.all(
+    targets.map(async (id) => {
+      const record = await readRecord(id);
+      if (!record) return null;
+      if (record.thinkingLevel === level) return id;
+      await writeAgent({ ...record, id, thinkingLevel: level });
+      return id;
+    }),
+  );
+  return { level, agents: changed.filter((id): id is string => id !== null) };
 }
 
 export async function deleteAgent(id: string): Promise<boolean> {

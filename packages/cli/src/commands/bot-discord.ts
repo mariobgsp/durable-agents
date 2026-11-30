@@ -1,6 +1,6 @@
 import { type Parsed, flag, has } from "../args.ts";
 import { fail, json, paint, print, table } from "../output.ts";
-import { connectOrUndefined } from "../client.ts";
+import { daemonCall } from "../client.ts";
 import { readConfig } from "../../../core/src/config.ts";
 import { readAgent } from "../../../core/src/agents.ts";
 import { addDiscordBot, discordBotByLabel, loadDiscordRegistry, maskDiscordToken, publicDiscordRegistry, removeDiscordBot, setDefaultDiscordBot, setDiscordBotDefaultAgent, setDiscordBotEnabled } from "../../../discord/src/registry.ts";
@@ -60,20 +60,16 @@ export async function runDiscordBot(parsed: Parsed): Promise<void> {
     const label = (flag(parsed, "label") ?? slug(me.username)).toLowerCase();
     const agent = flag(parsed, "agent");
     if (agent && !(await readAgent(agent))) fail("unknown agent: " + agent, 4);
-    const running = await connectOrUndefined();
-    if (running) {
-      try {
-        const result = await running.request<{ label: string; username: string; agent: string | null }>("bots.add", {
-          token: token.trim(),
-          label,
-          ...(agent ? { agent } : {}),
-        });
-        if (has(parsed, "json")) json(result);
-        else print(paint("green", "bot added") + " " + result.label + " · @" + result.username + (result.agent ? " · default " + result.agent : ""));
-        return;
-      } finally {
-        running.close();
-      }
+    const added = await daemonCall<{ label: string; username: string; agent: string | null }>("bots.add", {
+      token: token.trim(),
+      label,
+      ...(agent ? { agent } : {}),
+    });
+    if (added.called) {
+      const result = added.result;
+      if (has(parsed, "json")) json(result);
+      else print(paint("green", "bot added") + " " + result.label + " · @" + result.username + (result.agent ? " · default " + result.agent : ""));
+      return;
     }
     await addDiscordBot({
       label,
@@ -92,16 +88,11 @@ export async function runDiscordBot(parsed: Parsed): Promise<void> {
     const label = target ?? fail("usage: dura bot connect <label> <agent-id>", 2);
     const agent = parsed.positional[2] ?? fail("usage: dura bot connect <label> <agent-id>", 2);
     if (!(await readAgent(agent))) fail("unknown agent: " + agent, 4);
-    const running = await connectOrUndefined();
-    if (running) {
-      try {
-        const result = await running.request<{ agentId: string; freed: string[] }>("bots.pair", { bot: label, agent });
-        if (has(parsed, "json")) json(result);
-        else print(paint("green", "default agent") + " " + label + " → " + agent);
-        return;
-      } finally {
-        running.close();
-      }
+    const paired = await daemonCall<{ agentId: string; freed: string[] }>("bots.pair", { bot: label, agent });
+    if (paired.called) {
+      if (has(parsed, "json")) json(paired.result);
+      else print(paint("green", "default agent") + " " + label + " → " + agent);
+      return;
     }
     await setDiscordBotDefaultAgent(label, agent);
     print(paint("green", "default agent") + " " + label + " → " + agent + " (restart the daemon to apply)");
@@ -110,16 +101,11 @@ export async function runDiscordBot(parsed: Parsed): Promise<void> {
 
   if (action === "disconnect") {
     const label = target ?? fail("usage: dura bot disconnect <label>", 2);
-    const running = await connectOrUndefined();
-    if (running) {
-      try {
-        const result = await running.request<{ freed: string[] }>("bots.release", { bot: label });
-        if (has(parsed, "json")) json(result);
-        else print(result.freed.length ? "cleared " + result.freed.join(", ") : "no default agent on " + label);
-        return;
-      } finally {
-        running.close();
-      }
+    const released = await daemonCall<{ freed: string[] }>("bots.release", { bot: label });
+    if (released.called) {
+      if (has(parsed, "json")) json(released.result);
+      else print(released.result.freed.length ? "cleared " + released.result.freed.join(", ") : "no default agent on " + label);
+      return;
     }
     await setDiscordBotDefaultAgent(label, null);
     print("cleared default agent on " + label);
@@ -128,16 +114,11 @@ export async function runDiscordBot(parsed: Parsed): Promise<void> {
 
   if (action === "remove") {
     const label = target ?? fail("usage: dura bot remove <label>", 2);
-    const running = await connectOrUndefined();
-    if (running) {
-      try {
-        await running.request("bots.remove", { label });
-        if (has(parsed, "json")) json({ removed: true, label });
-        else print("removed bot " + label);
-        return;
-      } finally {
-        running.close();
-      }
+    const removed = await daemonCall("bots.remove", { label });
+    if (removed.called) {
+      if (has(parsed, "json")) json({ removed: true, label });
+      else print("removed bot " + label);
+      return;
     }
     await removeDiscordBot(label);
     print("removed bot " + label);
@@ -153,15 +134,10 @@ export async function runDiscordBot(parsed: Parsed): Promise<void> {
 
   if (action === "enable" || action === "disable") {
     const label = target ?? fail("usage: dura bot " + action + " <label>", 2);
-    const running = await connectOrUndefined();
-    if (running) {
-      try {
-        await running.request(action === "enable" ? "bots.enable" : "bots.disable", { label });
-        print(label + " " + (action === "enable" ? "enabled" : "disabled"));
-        return;
-      } finally {
-        running.close();
-      }
+    const toggled = await daemonCall(action === "enable" ? "bots.enable" : "bots.disable", { label });
+    if (toggled.called) {
+      print(label + " " + (action === "enable" ? "enabled" : "disabled"));
+      return;
     }
     await setDiscordBotEnabled(label, action === "enable");
     print(label + " " + (action === "enable" ? "enabled" : "disabled") + " (restart to apply)");

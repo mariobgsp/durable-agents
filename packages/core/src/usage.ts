@@ -2,6 +2,7 @@ import type { EntryRecord } from "@earendil-works/pi-durable";
 import type { Usage } from "@earendil-works/pi-ai";
 import { context, harnessInstance } from "./harness.ts";
 import { allSessionRecords, conversationIdFromParam } from "./sessions.ts";
+import { firstModelMessage, numberOf } from "./transcript.ts";
 import { readStatelessUsage } from "./usage-ledger.ts";
 
 /**
@@ -58,14 +59,7 @@ type Message = {
 };
 
 function messageOf(entry: EntryRecord): Message | undefined {
-  const model = entry.model;
-  if (!Array.isArray(model) || model.length === 0) return undefined;
-  const first: unknown = model[0];
-  return first && typeof first === "object" ? (first as Message) : undefined;
-}
-
-function numberOf(value: unknown): number {
-  return typeof value === "number" && Number.isFinite(value) ? value : 0;
+  return firstModelMessage(entry) as Message | undefined;
 }
 
 function empty(): UsageNumbers {
@@ -81,10 +75,6 @@ function add(target: UsageNumbers, usage: Usage | undefined): void {
   target.output += numberOf(usage.output);
   target.cacheRead += numberOf(usage.cacheRead);
   target.cacheWrite += numberOf(usage.cacheWrite);
-}
-
-function addAll(target: UsageNumbers, usage: Usage | undefined): void {
-  add(target, usage);
 }
 
 function merge(target: UsageNumbers, source: UsageNumbers): void {
@@ -109,56 +99,62 @@ function copy(target: UsageNumbers): UsageNumbers {
   };
 }
 
-/** Local calendar day, which is what an owner means by "today". */
-function dayKey(timestamp: number): string {
-  const date = new Date(timestamp);
+/** Local calendar day, which is what an owner means by "today". Accepts a timestamp or a Date. */
+function dayKey(at: number | Date): string {
+  const date = at instanceof Date ? at : new Date(at);
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, "0");
   const day = String(date.getDate()).padStart(2, "0");
   return year + "-" + month + "-" + day;
 }
 
-function monthKey(timestamp: number): string {
-  return dayKey(timestamp).slice(0, 7);
-}
-
-function dayKeyOfDate(date: Date): string {
-  return dayKey(date.getTime());
-}
-
-function monthKeyOfDate(date: Date): string {
-  return monthKey(date.getTime());
+function monthKey(at: number | Date): string {
+  return dayKey(at).slice(0, 7);
 }
 
 /** Today's and this month's keys in the server's own zone. */
 function nowKeys(now = Date.now()): { today: string; month: string } {
   const date = new Date(now);
-  return { today: dayKeyOfDate(date), month: monthKeyOfDate(date) };
+  return { today: dayKey(date), month: monthKey(date) };
 }
 
 /**
- * Every local day from the first record through today, oldest first, including empty days.
+ * Every local day/month from the first record through today, oldest first, including empty days.
  * A chart of "the last N days" that silently drops quiet days lies about the shape of the work.
  */
+function eachPeriod<K extends "date" | "month">(
+  kind: K,
+  filled: Map<string, UsageNumbers>,
+  firstAt: number | null,
+): (UsageNumbers & Record<K, string>)[] {
+  if (firstAt === null) return [];
+  const daily = kind === "date";
+  const start = new Date(firstAt);
+  const end = new Date();
+  const out: (UsageNumbers & Record<K, string>)[] = [];
+  const cursor = daily
+    ? new Date(start.getFullYear(), start.getMonth(), start.getDate(), 12, 0, 0, 0)
+    : new Date(start.getFullYear(), start.getMonth(), 1, 12, 0, 0, 0);
+  const last = daily
+    ? new Date(end.getFullYear(), end.getMonth(), end.getDate(), 12, 0, 0, 0)
+    : new Date(end.getFullYear(), end.getMonth(), 1, 12, 0, 0, 0);
+  // A clock that moved backwards must not create an unbounded series.
+  let guard = 0;
+  while (cursor.getTime() <= last.getTime() && guard < 20_000) {
+    const key = daily ? dayKey(cursor) : monthKey(cursor);
+    out.push({ [kind]: key, ...copy(filled.get(key) ?? empty()) } as UsageNumbers & Record<K, string>);
+    if (daily) cursor.setDate(cursor.getDate() + 1);
+    else cursor.setMonth(cursor.getMonth() + 1);
+    guard += 1;
+  }
+  return out;
+}
+
 function allDays(
   filled: Map<string, UsageNumbers>,
   firstAt: number | null,
 ): (UsageNumbers & { date: string })[] {
-  if (firstAt === null) return [];
-  const start = new Date(firstAt);
-  const end = new Date();
-  const out: (UsageNumbers & { date: string })[] = [];
-  const cursor = new Date(start.getFullYear(), start.getMonth(), start.getDate(), 12, 0, 0, 0);
-  const last = new Date(end.getFullYear(), end.getMonth(), end.getDate(), 12, 0, 0, 0);
-  // A clock that moved backwards must not create an unbounded series.
-  let guard = 0;
-  while (cursor.getTime() <= last.getTime() && guard < 20_000) {
-    const key = dayKeyOfDate(cursor);
-    out.push({ date: key, ...copy(filled.get(key) ?? empty()) });
-    cursor.setDate(cursor.getDate() + 1);
-    guard += 1;
-  }
-  return out;
+  return eachPeriod("date", filled, firstAt);
 }
 
 /** Every local month from the first record through the current month, zero-filled. */
@@ -166,20 +162,7 @@ function allMonths(
   filled: Map<string, UsageNumbers>,
   firstAt: number | null,
 ): (UsageNumbers & { month: string })[] {
-  if (firstAt === null) return [];
-  const start = new Date(firstAt);
-  const end = new Date();
-  const out: (UsageNumbers & { month: string })[] = [];
-  const cursor = new Date(start.getFullYear(), start.getMonth(), 1, 12, 0, 0, 0);
-  const last = new Date(end.getFullYear(), end.getMonth(), 1, 12, 0, 0, 0);
-  let guard = 0;
-  while (cursor.getTime() <= last.getTime() && guard < 1_200) {
-    const key = monthKeyOfDate(cursor);
-    out.push({ month: key, ...copy(filled.get(key) ?? empty()) });
-    cursor.setMonth(cursor.getMonth() + 1);
-    guard += 1;
-  }
-  return out;
+  return eachPeriod("month", filled, firstAt);
 }
 
 function periodsFrom(days: (UsageNumbers & { date: string })[], totals: UsageNumbers): Record<UsagePeriod, UsageNumbers> {
@@ -194,14 +177,14 @@ function periodsFrom(days: (UsageNumbers & { date: string })[], totals: UsageNum
   };
   if (days.length === 0) return periods;
   const now = new Date();
-  const today = dayKeyOfDate(now);
+  const today = dayKey(now);
   const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 12, 0, 0, 0);
-  const yesterdayKey = dayKeyOfDate(yesterday);
+  const yesterdayKey = dayKey(yesterday);
   const sevenStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 6, 12, 0, 0, 0);
   const thirtyStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29, 12, 0, 0, 0);
-  const thisMonth = monthKeyOfDate(now);
+  const thisMonth = monthKey(now);
   const lastMonthDate = new Date(now.getFullYear(), now.getMonth() - 1, 1, 12, 0, 0, 0);
-  const lastMonth = monthKeyOfDate(lastMonthDate);
+  const lastMonth = monthKey(lastMonthDate);
   for (const day of days) {
     const date = new Date(day.date + "T12:00:00");
     if (day.date === today) merge(periods.today, day);
@@ -269,43 +252,54 @@ export async function usageReport(fresh = false): Promise<UsageReport> {
   };
 
   const harness = harnessInstance();
-  for (const { conversationId, agentId } of ownership) {
-    const id = conversationIdFromParam(conversationId);
-    if (id === null) continue;
-    const conversation = await harness.conversation(id, context);
-    if (!conversation) continue;
-    const view = await conversation.viewState(context);
-
-    for (const entry of view.value.entries) {
-      const message = messageOf(entry);
-      if (entry.kind === "pi.assistant") {
-        const at = numberOf(message?.timestamp);
-        addAll(totals, message?.usage);
-        addAgent(agentId, at, message?.usage);
-        addDay(at, message?.usage);
-        const provider = typeof message?.provider === "string" ? message.provider : "unknown";
-        const modelId = typeof message?.model === "string" ? message.model : "unknown";
-        const key = provider + "/" + modelId;
-        const model = models.get(key) ?? empty();
-        add(model, message?.usage);
-        models.set(key, model);
-        continue;
-      }
-      if (entry.kind === "pi.tool-result") {
-        const name = typeof message?.toolName === "string" ? message.toolName : "unknown";
-        const slot = tools.get(name) ?? { calls: 0, errors: 0, delays: 0 };
-        slot.calls += 1;
-        if (message?.isError === true) slot.errors += 1;
-        slot.delays += numberOf(message?.durationMs);
-        tools.set(name, slot);
-      }
+  const accumulate = (entry: EntryRecord, agentId: string | undefined): void => {
+    const message = messageOf(entry);
+    if (entry.kind === "pi.assistant") {
+      const at = numberOf(message?.timestamp);
+      add(totals, message?.usage);
+      addAgent(agentId, at, message?.usage);
+      addDay(at, message?.usage);
+      const provider = typeof message?.provider === "string" ? message.provider : "unknown";
+      const modelId = typeof message?.model === "string" ? message.model : "unknown";
+      const key = provider + "/" + modelId;
+      const model = models.get(key) ?? empty();
+      add(model, message?.usage);
+      models.set(key, model);
+      return;
+    }
+    if (entry.kind === "pi.tool-result") {
+      const name = typeof message?.toolName === "string" ? message.toolName : "unknown";
+      const slot = tools.get(name) ?? { calls: 0, errors: 0, delays: 0 };
+      slot.calls += 1;
+      if (message?.isError === true) slot.errors += 1;
+      slot.delays += numberOf(message?.durationMs);
+      tools.set(name, slot);
+    }
+  };
+  // The per-conversation reads are independent; run a bounded batch at a
+  // time so a large fleet does not serialise on every Usage visit. The
+  // aggregation below is order-independent, so the report is unchanged.
+  const CONVERSATION_BATCH = 8;
+  for (let start = 0; start < ownership.length; start += CONVERSATION_BATCH) {
+    const batch = await Promise.all(
+      ownership.slice(start, start + CONVERSATION_BATCH).map(async ({ conversationId, agentId }) => {
+        const id = conversationIdFromParam(conversationId);
+        if (id === null) return undefined;
+        const conversation = await harness.conversation(id, context);
+        if (!conversation) return undefined;
+        return { agentId, view: await conversation.viewState(context) };
+      }),
+    );
+    for (const item of batch) {
+      if (!item) continue;
+      for (const entry of item.view.value.entries) accumulate(entry, item.agentId);
     }
   }
 
   const stateless = empty();
   for (const event of await readStatelessUsage()) {
     add(stateless, event.usage);
-    addAll(totals, event.usage);
+    add(totals, event.usage);
     addAgent(event.agentId, event.at, event.usage);
     addDay(event.at, event.usage);
     const key = event.provider + "/" + event.modelId;

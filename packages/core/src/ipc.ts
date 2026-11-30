@@ -71,10 +71,17 @@ export async function createIpcServer(socketPath: string, handler: IpcHandler): 
     clients.add(entry);
     socket.on("data", (chunk: string) => {
       entry.buffer += chunk;
+      // Collect every complete line first and compact the buffer once: per-line slicing copies the
+      // whole remainder, which turns a large or chatty frame into quadratic string traffic.
       let index: number;
-      while ((index = entry.buffer.indexOf("\n")) >= 0) {
-        const raw = entry.buffer.slice(0, index).trim();
-        entry.buffer = entry.buffer.slice(index + 1);
+      let start = 0;
+      const raws: string[] = [];
+      while ((index = entry.buffer.indexOf("\n", start)) >= 0) {
+        raws.push(entry.buffer.slice(start, index).trim());
+        start = index + 1;
+      }
+      if (start > 0) entry.buffer = entry.buffer.slice(start);
+      for (const raw of raws) {
         if (!raw) continue;
         void handleLine(raw, entry);
       }
@@ -131,7 +138,12 @@ export async function createIpcServer(socketPath: string, handler: IpcHandler): 
       await rm(socketPath, { force: true });
     },
     broadcast: (event, data) => {
-      for (const entry of clients) entry.connection.send(event, data);
+      // One frame for every subscriber: serializing per client repeats the same JSON for each socket.
+      const frame = line({ event, data } satisfies IpcEvent);
+      for (const entry of clients) {
+        if (entry.socket.destroyed) continue;
+        entry.socket.write(frame);
+      }
     },
     clientCount: () => clients.size,
   };

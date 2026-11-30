@@ -1,6 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname } from "node:path";
+import { log } from "./logger.ts";
 import type { AgentChange, Conversation, ConversationId, EntryId, ToolRegistration } from "@earendil-works/pi-durable";
 import { appendMemory, readAgent, readMemory, renderInstructions, writeAgent, type ThinkingLevel } from "./agents.ts";
 import { preferTool } from "./remember.ts";
@@ -164,6 +165,12 @@ async function writeIndex(sessions: readonly SessionRecord[]): Promise<void> {
   const tmp = sessionsPath + ".tmp";
   await writeFile(tmp, JSON.stringify({ sessions }, null, 2));
   await rename(tmp, sessionsPath);
+}
+
+/** One record by numeric id, for callers that used to scan the whole index themselves. */
+export async function findSessionRecord(id: string | number): Promise<SessionRecord | undefined> {
+  const numeric = Number(id);
+  return (await readIndex()).find((session) => session.id === numeric);
 }
 
 function toWireSession(record: SessionRecord): WireSession {
@@ -594,6 +601,9 @@ export async function createSession(
   agentId?: string,
   origin?: SessionOrigin,
 ): Promise<WireSession> {
+  // Wall-time span (measurement only): creation fans out to model resolve, agent files,
+  // the durable conversation and the JSON index. Shape and values are unchanged.
+  const createdStarted = Date.now();
   const model = await resolveDefaultModel();
   // The prompt carries the fleet preferences, and they may have been edited by hand since boot.
   await refreshPreferences().catch(() => undefined);
@@ -619,6 +629,7 @@ export async function createSession(
     const sessions = await readIndex();
     sessions.push(record);
     await writeIndex(sessions);
+    log.debug("io.span", { span: "sessions.create", ms: Date.now() - createdStarted });
     return toWireSession(record);
   });
 }
@@ -748,8 +759,15 @@ export async function compactSession(id: string): Promise<boolean> {
 export async function transcript(id: string): Promise<WireMsg[]> {
   const conversation = await conversationOf(id);
   if (!conversation) return [];
+  // Two wall-time spans (measurement only): the SQLite view read, then the CPU build.
+  // The split is the point — it separates store IO from transcript shaping.
+  const viewStarted = Date.now();
   const view = await conversation.viewState(context);
-  return entriesToMsgs(view.value.entries);
+  log.debug("io.span", { span: "transcript.view", ms: Date.now() - viewStarted });
+  const buildStarted = Date.now();
+  const msgs = entriesToMsgs(view.value.entries);
+  log.debug("io.span", { span: "transcript.build", ms: Date.now() - buildStarted });
+  return msgs;
 }
 
 /**
@@ -845,6 +863,9 @@ export async function sendMessage(
   whenBusy: "steer" | "followUp" | "reject" = "followUp",
   options?: UserMessageOptions,
 ): Promise<{ submissionId: string } | null> {
+  // Wall-time span (measurement only): covers attachment prep, recall, submit and the index
+  // write, so the profile can split session JSON IO from the model wait that follows.
+  const sendStarted = Date.now();
   const record = await findSession(id);
   if (!record) return null;
   const conversation = await conversationOf(id);
@@ -887,6 +908,7 @@ export async function sendMessage(
     current.updatedAt = Date.now();
     await writeIndex(sessions);
   });
+  log.debug("io.span", { span: "sessions.send", ms: Date.now() - sendStarted });
   return { submissionId: String(submission.id) };
 }
 

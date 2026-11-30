@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { createListeners, createSerializer, readJsonFile, writeJsonFileAtomic } from "./store-utils.ts";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import { isActive } from "./activity.ts";
@@ -60,34 +59,22 @@ export class ScheduleError extends Error {
   }
 }
 
-let queue: Promise<unknown> = Promise.resolve();
-function serialize<T>(work: () => Promise<T>): Promise<T> {
-  const next = queue.then(work, work);
-  queue = next.catch(() => undefined);
-  return next;
-}
+const serialize = createSerializer();
 
 function timezone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 }
 
 async function readState(): Promise<ScheduleState> {
-  try {
-    const parsed = JSON.parse(await readFile(schedulesPath, "utf8")) as Partial<ScheduleState>;
-    return {
-      version: 1,
-      schedules: Array.isArray(parsed.schedules) ? (parsed.schedules as ScheduleRecord[]).filter(isRecord) : [],
-    };
-  } catch {
-    return { version: 1, schedules: [] };
-  }
+  const parsed = await readJsonFile<Partial<ScheduleState>>(schedulesPath, {});
+  return {
+    version: 1,
+    schedules: Array.isArray(parsed.schedules) ? (parsed.schedules as ScheduleRecord[]).filter(isRecord) : [],
+  };
 }
 
 async function writeState(state: ScheduleState): Promise<void> {
-  await mkdir(dirname(schedulesPath), { recursive: true });
-  const tmp = schedulesPath + ".tmp";
-  await writeFile(tmp, JSON.stringify(state, null, 2));
-  await rename(tmp, schedulesPath);
+  await writeJsonFileAtomic(schedulesPath, state);
 }
 
 function isRecord(value: unknown): value is ScheduleRecord {
@@ -103,20 +90,8 @@ function isRecord(value: unknown): value is ScheduleRecord {
   );
 }
 
-const listeners = new Set<() => void>();
-export function subscribeSchedules(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-function emit(): void {
-  for (const listener of listeners) {
-    try {
-      listener();
-    } catch {
-      /* One broken listener must not stop a schedule. */
-    }
-  }
-}
+const { subscribe: subscribeSchedules, emit } = createListeners();
+export { subscribeSchedules };
 
 function toWire(record: ScheduleRecord): WireSchedule {
   const { threadId, ...rest } = record;

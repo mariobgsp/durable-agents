@@ -17,7 +17,7 @@ import { syncBotCommands } from "../../../telegram/src/command-catalog.ts";
 import { listAgents } from "../../../core/src/agents.ts";
 import { readConfig } from "../../../core/src/config.ts";
 import { secret } from "../prompts.ts";
-import { connectOrUndefined } from "../client.ts";
+import { daemonCall } from "../client.ts";
 import { useBotRegistry } from "../bots.ts";
 import { assignBotToAgent, normalizeBotAssignments, releaseBot } from "../../../core/src/agent-admin.ts";
 
@@ -87,24 +87,28 @@ export async function runBot(parsed: Parsed): Promise<void> {
     }
     if (!token) token = await secret("Bot token from @BotFather");
     if (!token.includes(":")) fail("that does not look like a bot token", 2);
-    const running = await connectOrUndefined();
-    if (running) {
-      try {
-        const result = await running.request<{ label: string; username: string }>("bots.add", {
-          token,
-          ...(flag(parsed, "label") ? { label: flag(parsed, "label") } : {}),
-        });
-        const agent = flag(parsed, "agent");
-        if (agent) await running.request("bots.pair", { bot: result.label, agent });
-        if (has(parsed, "json")) json({ ...result, agent: agent ?? null });
-        else {
-          print(paint("green", "bot added") + " " + result.label + " · @" + result.username + " · " + (agent ? "agent " + agent : paint("yellow", "unpaired")));
-          if (!agent) print(paint("dim", "connect it with: dura bot connect " + result.label + " <agent>"));
+    const added = await daemonCall<{ label: string; username: string }>("bots.add", {
+      token,
+      ...(flag(parsed, "label") ? { label: flag(parsed, "label") } : {}),
+    });
+    if (added.called) {
+      const result = added.result;
+      const agent = flag(parsed, "agent");
+      if (agent) {
+        const paired = await daemonCall("bots.pair", { bot: result.label, agent });
+        if (!paired.called) {
+          // The daemon went away between the two calls: pair locally so the
+          // success message below never claims a pairing that did not happen.
+          await useBotRegistry();
+          await assignBotToAgent(result.label, agent, "cli");
         }
-        return;
-      } finally {
-        running.close();
       }
+      if (has(parsed, "json")) json({ ...result, agent: agent ?? null });
+      else {
+        print(paint("green", "bot added") + " " + result.label + " · @" + result.username + " · " + (agent ? "agent " + agent : paint("yellow", "unpaired")));
+        if (!agent) print(paint("dim", "connect it with: dura bot connect " + result.label + " <agent>"));
+      }
+      return;
     }
     const config = await readConfig();
     const api = new BotApi({ token, apiBase: config.telegram.apiBase });
@@ -135,16 +139,12 @@ export async function runBot(parsed: Parsed): Promise<void> {
   if (action === "connect") {
     const label = target ?? fail("usage: dura bot connect <label> <agent-id>", 2);
     const agent = parsed.positional[2] ?? fail("usage: dura bot connect <label> <agent-id>", 2);
-    const running = await connectOrUndefined();
-    if (running) {
-      try {
-        const result = await running.request<{ agentId: string; freed: string[] }>("bots.pair", { bot: label, agent });
-        if (has(parsed, "json")) json(result);
-        else print(paint("green", "connected") + " " + label + " → " + agent + (result.freed.length ? " · unpaired " + result.freed.join(", ") : ""));
-        return;
-      } finally {
-        running.close();
-      }
+    const paired = await daemonCall<{ agentId: string; freed: string[] }>("bots.pair", { bot: label, agent });
+    if (paired.called) {
+      const result = paired.result;
+      if (has(parsed, "json")) json(result);
+      else print(paint("green", "connected") + " " + label + " → " + agent + (result.freed.length ? " · unpaired " + result.freed.join(", ") : ""));
+      return;
     }
     await useBotRegistry();
     const result = await assignBotToAgent(label, agent, "cli");
@@ -154,32 +154,22 @@ export async function runBot(parsed: Parsed): Promise<void> {
 
   if (action === "disconnect") {
     const label = target ?? fail("usage: dura bot disconnect <label>", 2);
-    const running = await connectOrUndefined();
-    if (running) {
-      try {
-        const result = await running.request<{ freed: string[] }>("bots.release", { bot: label });
-        if (has(parsed, "json")) json(result);
-        else print(result.freed.length ? "unpaired " + result.freed.join(", ") : "no agent held " + label);
-        return;
-      } finally {
-        running.close();
-      }
+    const released = await daemonCall<{ freed: string[] }>("bots.release", { bot: label });
+    if (released.called) {
+      if (has(parsed, "json")) json(released.result);
+      else print(released.result.freed.length ? "unpaired " + released.result.freed.join(", ") : "no agent held " + label);
+      return;
     }
     print("unpaired " + (await releaseBot(label, "cli")).join(", "));
     return;
   }
 
   if (action === "normalize") {
-    const running = await connectOrUndefined();
-    if (running) {
-      try {
-        const result = await running.request<{ cleared: { agentId: string; bot: string }[] }>("bots.normalize");
-        if (has(parsed, "json")) json(result);
-        else print(result.cleared.length ? "unpaired: " + result.cleared.map((entry) => entry.agentId).join(", ") : "no duplicate bot assignments");
-        return;
-      } finally {
-        running.close();
-      }
+    const normalized = await daemonCall<{ cleared: { agentId: string; bot: string }[] }>("bots.normalize");
+    if (normalized.called) {
+      if (has(parsed, "json")) json(normalized.result);
+      else print(normalized.result.cleared.length ? "unpaired: " + normalized.result.cleared.map((entry) => entry.agentId).join(", ") : "no duplicate bot assignments");
+      return;
     }
     const cleared = await normalizeBotAssignments();
     print(cleared.length ? "unpaired: " + cleared.map((entry) => entry.agentId).join(", ") : "no duplicate bot assignments");

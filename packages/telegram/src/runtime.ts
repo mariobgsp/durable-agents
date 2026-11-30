@@ -140,6 +140,7 @@ export class TelegramRuntime {
   private readonly handles = new Map<string, BotHandle>();
   private stopping = false;
   private readonly seen = new Map<string, number>();
+  private lastSeenSweep = 0;
   /** Bots that already reported a restart and recovered their deliveries, so a bot that comes up late
    *  repeats neither the notice nor the recovery for a bot that was already up. */
   private readonly restartReported = new Set<string>();
@@ -2088,8 +2089,14 @@ export class TelegramRuntime {
     const key = chatKey(message.chat.id, message.message_thread_id);
     const seenKey = handle.label + ":" + message.chat.id + ":" + message.message_id;
     if (this.seen.has(seenKey)) return;
-    this.seen.set(seenKey, Date.now());
-    for (const [entry, at] of this.seen) if (Date.now() - at > 10 * 60_000) this.seen.delete(entry);
+    const now = Date.now();
+    this.seen.set(seenKey, now);
+    // The expiry rule is unchanged (entries older than ten minutes go); the sweep itself runs at most
+    // once a minute instead of walking the whole map — and calling Date.now per entry — on every message.
+    if (now - this.lastSeenSweep > 60_000) {
+      this.lastSeenSweep = now;
+      for (const [entry, at] of this.seen) if (now - at > 10 * 60_000) this.seen.delete(entry);
+    }
 
     const binding = getChat(this.state, handle.label, key) ?? getChat(this.state, handle.label, String(message.chat.id));
     if (!binding?.sessionId) {

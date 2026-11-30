@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { type Parsed, flag, has } from "../args.ts";
+import { runAttached } from "../exec.ts";
 import { fail, json, paint, print, table } from "../output.ts";
 import { choose, confirm, interactive, ask } from "../prompts.ts";
 import { useBotRegistry } from "../bots.ts";
@@ -270,11 +270,8 @@ export async function runAgent(parsed: Parsed): Promise<void> {
       const path = resolve(dir, doc === "agent" ? "AGENT.md" : "SOUL.md");
       await writeFile(path, current, { mode: 0o600 });
       const editor = process.env.VISUAL ?? process.env.EDITOR ?? "vi";
-      const child = spawn(editor, [path], { stdio: "inherit" });
-      await new Promise<void>((done, failed) => {
-        child.on("exit", (code) => (code === 0 ? done() : failed(new Error("editor exited " + code))));
-        child.on("error", failed);
-      });
+      const code = await runAttached(editor, [path]);
+      if (code !== 0) throw new Error("editor exited " + code);
       text = await readFile(path, "utf8");
       await rm(dir, { recursive: true, force: true });
     } else {

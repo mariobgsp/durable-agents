@@ -1,6 +1,7 @@
 import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { log } from "./logger.ts";
 import { agentsDir } from "./agents.ts";
 import { artifactsBytes } from "./artifacts.ts";
 import { dataDir, dbPath, meshPath, schedulesPath, sessionsPath, usageLedgerPath } from "./paths.ts";
@@ -48,6 +49,10 @@ async function sizeOf(path: string): Promise<number> {
 
 /** Bytes on disk, split by what a reader would recognise. */
 export async function storageReport(): Promise<StorageReport> {
+  // Wall-time span (measurement only): sequential stats, so the profile
+  // can split local disk IO from SQLite and model waits. Shape and values are unchanged.
+  const started = Date.now();
+  try {
   const databaseBytes = await sizeOf(dbPath);
   const walBytes = await sizeOf(dbPath + "-wal");
   const sharedMemoryBytes = await sizeOf(dbPath + "-shm");
@@ -84,6 +89,9 @@ export async function storageReport(): Promise<StorageReport> {
       usageLedgerBytes +
       artifactBytes,
   };
+  } finally {
+    log.debug("io.span", { span: "storage.report", ms: Date.now() - started });
+  }
 }
 
 export type CleanupResult = { before: StorageReport; after: StorageReport; reclaimedBytes: number };
@@ -96,6 +104,8 @@ export type CleanupResult = { before: StorageReport; after: StorageReport; recla
  * flight instead of failing the request.
  */
 export async function cleanupStorage(): Promise<CleanupResult> {
+  const started = Date.now();
+  try {
   const before = await storageReport();
   const db = await openDatabase();
   try {
@@ -107,6 +117,9 @@ export async function cleanupStorage(): Promise<CleanupResult> {
   }
   const after = await storageReport();
   return { before, after, reclaimedBytes: Math.max(0, before.totalBytes - after.totalBytes) };
+  } finally {
+    log.debug("io.span", { span: "storage.cleanup", ms: Date.now() - started });
+  }
 }
 
 export type PurgeResult = {
@@ -148,6 +161,8 @@ export async function purgeConversation(
   conversationId: string,
   transcript: unknown,
 ): Promise<PurgeResult> {
+  const started = Date.now();
+  try {
   const exportsDir = resolve(dataDir, "exports");
   await mkdir(exportsDir, { recursive: true });
   const exportPath = resolve(exportsDir, `${conversationId}.json`);
@@ -178,4 +193,7 @@ export async function purgeConversation(
   }
   const after = await storageReport();
   return { exportPath, removedRows, reclaimedBytes: Math.max(0, before.totalBytes - after.totalBytes) };
+  } finally {
+    log.debug("io.span", { span: "storage.purge", ms: Date.now() - started });
+  }
 }

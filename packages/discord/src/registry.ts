@@ -1,5 +1,5 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { atomicWriteJson, maskSecret, validBotLabel } from "../../core/src/bot-shared.ts";
+import { readJsonFile } from "../../core/src/store-utils.ts";
 import { discordBotsPath } from "../../core/src/paths.ts";
 
 /**
@@ -32,17 +32,16 @@ export class DiscordRegistryError extends Error {
 }
 
 export function validDiscordLabel(label: string): boolean {
-  return /^[a-z0-9][a-z0-9-]{0,31}$/.test(label);
+  return validBotLabel(label);
 }
 
 export function maskDiscordToken(token: string): string {
-  if (token.length <= 12) return "***";
-  return token.slice(0, 5) + "…" + token.slice(-4);
+  return maskSecret(token, 5, 12);
 }
 
 export async function loadDiscordRegistry(): Promise<DiscordRegistry> {
   try {
-    const parsed = JSON.parse(await readFile(discordBotsPath, "utf8")) as Partial<DiscordRegistry>;
+    const parsed = (await readJsonFile(discordBotsPath, {})) as Partial<DiscordRegistry>;
     return {
       version: 1,
       default: typeof parsed.default === "string" ? parsed.default : "",
@@ -64,11 +63,7 @@ export async function loadDiscordRegistry(): Promise<DiscordRegistry> {
 }
 
 export async function saveDiscordRegistry(registry: DiscordRegistry): Promise<void> {
-  await mkdir(dirname(discordBotsPath), { recursive: true, mode: 0o700 });
-  const tmp = discordBotsPath + ".tmp";
-  await writeFile(tmp, JSON.stringify(registry, null, 2) + "\n", { mode: 0o600 });
-  await chmod(tmp, 0o600);
-  await rename(tmp, discordBotsPath);
+  await atomicWriteJson(discordBotsPath, registry);
 }
 
 export function discordBotByLabel(registry: DiscordRegistry, label: string): DiscordBotRecord | undefined {

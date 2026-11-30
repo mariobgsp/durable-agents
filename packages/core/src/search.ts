@@ -62,8 +62,16 @@ function resultUrl(href: string): string | undefined {
   }
 }
 
+/** One compiled pattern per attribute name: `attribute` runs per anchor, so do not recompile per call. */
+const attrPatterns = new Map<string, RegExp>();
+
 function attribute(attributes: string, name: string): string | undefined {
-  return new RegExp("\\b" + name + "\\s*=\\s*\"([^\"]*)\"", "i").exec(attributes)?.[1];
+  let pattern = attrPatterns.get(name);
+  if (!pattern) {
+    pattern = new RegExp("\\b" + name + "\\s*=\\s*\"([^\"]*)\"", "i");
+    attrPatterns.set(name, pattern);
+  }
+  return pattern.exec(attributes)?.[1];
 }
 
 /** Title links of the result list, in page order. */

@@ -1,6 +1,6 @@
 import { type Parsed, flag, has } from "../args.ts";
 import { fail, json, paint, print } from "../output.ts";
-import { connectOrUndefined } from "../client.ts";
+import { daemonCall } from "../client.ts";
 import { readConfig } from "../../../core/src/config.ts";
 import { defaultDiscordBot, discordBotByLabel, loadDiscordRegistry, publicDiscordRegistry } from "../../../discord/src/registry.ts";
 import { loadDiscordUsers } from "../../../discord/src/users.ts";
@@ -69,16 +69,11 @@ export async function runDiscord(parsed: Parsed): Promise<void> {
 
   if (action === "threads") {
     const guildId = flag(parsed, "guild") ?? fail("usage: dura discord threads --guild <id>", 2);
-    const running = await connectOrUndefined();
-    if (running) {
-      try {
-        const threads = await running.request<unknown[]>("discord.threads", { guildId });
-        if (has(parsed, "json")) json(threads);
-        else for (const thread of threads as { id: string; name?: string; archived?: boolean }[]) print("· " + (thread.name ?? thread.id) + " · " + thread.id + (thread.archived ? " · archived" : ""));
-        return;
-      } finally {
-        running.close();
-      }
+    const via = await daemonCall<{ id: string; name?: string; archived?: boolean }[]>("discord.threads", { guildId });
+    if (via.called) {
+      if (has(parsed, "json")) json(via.result);
+      else for (const thread of via.result) print("· " + (thread.name ?? thread.id) + " · " + thread.id + (thread.archived ? " · archived" : ""));
+      return;
     }
     const { api } = await bot(label);
     const threads = await api.listActiveThreads(guildId);
@@ -100,24 +95,19 @@ export async function runDiscord(parsed: Parsed): Promise<void> {
     const reason = flag(parsed, "reason") ?? fail("--reason is required", 2);
     const minutes = Number(flag(parsed, "minutes") ?? "10");
     const deleteDays = Number(flag(parsed, "delete-days") ?? "0");
-    const running = await connectOrUndefined();
-    if (running) {
-      try {
-        const result = await running.request<{ ok: boolean; text?: string; error?: string }>("discord.mod", {
-          action: moderationAction,
-          guildId,
-          userId,
-          reason,
-          ...(moderationAction === "timeout" ? { minutes } : {}),
-          ...(moderationAction === "ban" ? { deleteDays } : {}),
-        });
-        if (!result.ok) fail(result.error ?? "moderation failed", 1);
-        if (has(parsed, "json")) json(result);
-        else print(paint("green", "ok") + " " + (result.text ?? moderationAction));
-        return;
-      } finally {
-        running.close();
-      }
+    const via = await daemonCall<{ ok: boolean; text?: string; error?: string }>("discord.mod", {
+      action: moderationAction,
+      guildId,
+      userId,
+      reason,
+      ...(moderationAction === "timeout" ? { minutes } : {}),
+      ...(moderationAction === "ban" ? { deleteDays } : {}),
+    });
+    if (via.called) {
+      if (!via.result.ok) fail(via.result.error ?? "moderation failed", 1);
+      if (has(parsed, "json")) json(via.result);
+      else print(paint("green", "ok") + " " + (via.result.text ?? moderationAction));
+      return;
     }
     const { entry, api } = await bot(label);
     const result = await moderate(api, {
@@ -139,16 +129,11 @@ export async function runDiscord(parsed: Parsed): Promise<void> {
   if (action === "commands") {
     const sub = parsed.positional[1] ?? "sync";
     if (sub !== "sync") fail("usage: dura discord commands sync", 2);
-    const running = await connectOrUndefined();
-    if (running) {
-      try {
-        const result = await running.request<{ count: number }>("discord.commands", label ? { label } : {});
-        if (has(parsed, "json")) json(result);
-        else print(paint("green", "synced") + " " + result.count + " commands");
-        return;
-      } finally {
-        running.close();
-      }
+    const via = await daemonCall<{ count: number }>("discord.commands", label ? { label } : {});
+    if (via.called) {
+      if (has(parsed, "json")) json(via.result);
+      else print(paint("green", "synced") + " " + via.result.count + " commands");
+      return;
     }
     const { entry, api } = await bot(label);
     const result = await syncDiscordCommands(api, entry.applicationId);

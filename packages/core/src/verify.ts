@@ -32,9 +32,12 @@ export type VerifyOptions = {
   timeoutMs?: number;
 };
 
-function timed<T>(work: () => Promise<T>): Promise<{ value: T; ms: number }> {
-  const started = Date.now();
-  return work().then((value) => ({ value, ms: Date.now() - started }));
+function pass(name: string, detail: string, required: boolean, ms?: number, ok = true): Check {
+  return { name, ok, detail, required, ...(ms === undefined ? {} : { ms }) };
+}
+
+function fail(name: string, error: unknown, required: boolean, ms?: number): Check {
+  return { name, ok: false, detail: String(error), required, ...(ms === undefined ? {} : { ms }) };
 }
 
 async function checkHome(): Promise<Check[]> {
@@ -44,21 +47,16 @@ async function checkHome(): Promise<Check[]> {
     const file = duraHome + "/.verify-" + process.pid;
     await writeFile(file, "ok", { mode: 0o600 });
     await rm(file, { force: true });
-    checks.push({ name: "home-writable", ok: true, detail: duraHome, required: true, ms: Date.now() - started });
+    checks.push(pass("home-writable", duraHome, true, Date.now() - started));
   } catch (error) {
-    checks.push({ name: "home-writable", ok: false, detail: String(error), required: true });
+    checks.push(fail("home-writable", error, true));
   }
   try {
     const info = await stat(configPath);
     const mode = (info.mode & 0o777).toString(8);
-    checks.push({
-      name: "config-mode",
-      ok: (info.mode & 0o077) === 0,
-      detail: mode + " " + configPath,
-      required: true,
-    });
+    checks.push(pass("config-mode", mode + " " + configPath, true, undefined, (info.mode & 0o077) === 0));
   } catch (error) {
-    checks.push({ name: "config-mode", ok: false, detail: String(error), required: true });
+    checks.push(fail("config-mode", error, true));
   }
   return checks;
 }
@@ -70,15 +68,9 @@ async function checkProvider(config: DuraConfig): Promise<Check[]> {
   try {
     const available = await models.getAvailable(provider);
     const ids = available.map((model) => (model as { id?: unknown }).id).filter((id): id is string => typeof id === "string");
-    checks.push({
-      name: "provider-models",
-      ok: ids.length > 0,
-      detail: provider + ": " + ids.length + " models",
-      required: true,
-      ms: Date.now() - started,
-    });
+    checks.push(pass("provider-models", provider + ": " + ids.length + " models", true, Date.now() - started, ids.length > 0));
   } catch (error) {
-    checks.push({ name: "provider-models", ok: false, detail: provider + ": " + String(error), required: true });
+    checks.push(fail("provider-models", provider + ": " + String(error), true));
     return checks;
   }
 
@@ -97,21 +89,24 @@ async function checkProvider(config: DuraConfig): Promise<Check[]> {
     const text = Array.isArray((answer as { content?: unknown })?.content)
       ? ((answer as { content: { text?: unknown }[] }).content).map((block) => (typeof block.text === "string" ? block.text : "")).join("")
       : "";
-    checks.push({
-      name: "provider-completion",
-      ok: text.trim().length > 0,
-      detail: provider + "/" + config.models.default.modelId + " answered: " + text.trim().slice(0, 40),
-      required: true,
-      ms: Date.now() - startedCall,
-    });
+    checks.push(
+      pass(
+        "provider-completion",
+        provider + "/" + config.models.default.modelId + " answered: " + text.trim().slice(0, 40),
+        true,
+        Date.now() - startedCall,
+        text.trim().length > 0,
+      ),
+    );
   } catch (error) {
-    checks.push({
-      name: "provider-completion",
-      ok: false,
-      detail: provider + "/" + config.models.default.modelId + ": " + String(error),
-      required: true,
-      ms: Date.now() - startedCall,
-    });
+    checks.push(
+      fail(
+        "provider-completion",
+        provider + "/" + config.models.default.modelId + ": " + String(error),
+        true,
+        Date.now() - startedCall,
+      ),
+    );
   }
   return checks;
 }
@@ -121,7 +116,7 @@ async function checkAgents(config: DuraConfig, bots: string[] | undefined): Prom
   const agents = await listAgents();
   const knownBots = new Set(bots ?? []);
   if (agents.length === 0) {
-    checks.push({ name: "agents", ok: false, detail: "no agents are configured", required: true });
+    checks.push(fail("agents", "no agents are configured", true));
     return checks;
   }
   let ok = true;
@@ -138,21 +133,19 @@ async function checkAgents(config: DuraConfig, bots: string[] | undefined): Prom
       problems.push(agent.id + ": bot " + agent.telegramBot + " is not configured");
     }
   }
-  checks.push({
-    name: "agents",
-    ok,
-    detail: ok
-      ? agents.length + " agents, models and bots resolve"
-      : problems.join("; "),
-    required: true,
-  });
+  checks.push(
+    pass("agents", ok ? agents.length + " agents, models and bots resolve" : problems.join("; "), true, undefined, ok),
+  );
   const orchestrator = config.orchestrator.agentId;
-  checks.push({
-    name: "orchestrator",
-    ok: Boolean(orchestrator && agents.some((agent) => agent.id === orchestrator)),
-    detail: orchestrator ? "orchestrator: " + orchestrator : "no orchestrator configured",
-    required: false,
-  });
+  checks.push(
+    pass(
+      "orchestrator",
+      orchestrator ? "orchestrator: " + orchestrator : "no orchestrator configured",
+      false,
+      undefined,
+      Boolean(orchestrator && agents.some((agent) => agent.id === orchestrator)),
+    ),
+  );
   return checks;
 }
 
@@ -188,26 +181,19 @@ async function checkIpc(): Promise<Check[]> {
   const checks: Check[] = [];
   try {
     const info = await stat(socketPath);
-    checks.push({
-      name: "ipc-socket",
-      ok: info.isSocket() && (info.mode & 0o077) === 0,
-      detail: socketPath + " mode " + (info.mode & 0o777).toString(8),
-      required: true,
-    });
+    checks.push(
+      pass("ipc-socket", socketPath + " mode " + (info.mode & 0o777).toString(8), true, undefined, info.isSocket() && (info.mode & 0o077) === 0),
+    );
   } catch (error) {
-    checks.push({ name: "ipc-socket", ok: false, detail: String(error), required: true });
+    checks.push(fail("ipc-socket", error, true));
   }
   const listeners = await tcpListenersFor();
-  checks.push({
-    name: "no-tcp-listener",
-    ok: listeners.length === 0,
-    detail: listeners.length === 0 ? "none" : listeners.join(", "),
-    required: true,
-  });
+  checks.push(pass("no-tcp-listener", listeners.length === 0 ? "none" : listeners.join(", "), true, undefined, listeners.length === 0));
   return checks;
 }
 
 async function checkSqlite(): Promise<Check> {
+  const started = Date.now();
   try {
     // Imported here: `node:sqlite` prints an experimental warning when it loads, and every command that
     // reaches this module would otherwise print a warning about a database it may never open.
@@ -219,9 +205,9 @@ async function checkSqlite(): Promise<Check> {
       db.close();
     }
     const info = await stat(dbPath);
-    return { name: "sqlite", ok: true, detail: Math.round(info.size / 1024) + " KiB", required: true };
+    return pass("sqlite", Math.round(info.size / 1024) + " KiB", true, Date.now() - started);
   } catch (error) {
-    return { name: "sqlite", ok: false, detail: String(error), required: true };
+    return fail("sqlite", error, true);
   }
 }
 
@@ -229,7 +215,7 @@ async function checkSqlite(): Promise<Check> {
 async function checkAgentPing(config: DuraConfig, timeoutMs: number): Promise<Check> {
   const agentId = config.orchestrator.agentId ?? (await listAgents())[0]?.id;
   const started = Date.now();
-  if (!agentId) return { name: "agent-ping", ok: false, detail: "no agent to ping", required: false };
+  if (!agentId) return fail("agent-ping", "no agent to ping", false);
   let sessionId: string | undefined;
   try {
     const session = await createSession("Connection test", agentId);
@@ -240,25 +226,13 @@ async function checkAgentPing(config: DuraConfig, timeoutMs: number): Promise<Ch
       const entries = await transcript(session.id);
       const answer = entries.find((entry) => entry.role === "assistant" && entry.text.trim().length > 0);
       if (answer) {
-        return {
-          name: "agent-ping",
-          ok: true,
-          detail: agentId + " answered in " + (Date.now() - started) + "ms",
-          required: false,
-          ms: Date.now() - started,
-        };
+        return pass("agent-ping", agentId + " answered in " + (Date.now() - started) + "ms", false, Date.now() - started);
       }
       await new Promise((done) => setTimeout(done, 250));
     }
-    return {
-      name: "agent-ping",
-      ok: false,
-      detail: "no answer within " + timeoutMs + "ms",
-      required: false,
-      ms: Date.now() - started,
-    };
+    return fail("agent-ping", "no answer within " + timeoutMs + "ms", false, Date.now() - started);
   } catch (error) {
-    return { name: "agent-ping", ok: false, detail: String(error), required: false, ms: Date.now() - started };
+    return fail("agent-ping", error, false, Date.now() - started);
   } finally {
     if (sessionId) {
       // A connection test is not a conversation worth retaining: export nothing, delete the rows now.

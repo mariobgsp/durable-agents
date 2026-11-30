@@ -7,73 +7,14 @@ import { spawn } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
-import { connect } from "node:net";
+import { Ipc, sleep } from "./ipc.mjs";
 import { startFakeTelegram } from "./fake-telegram.mjs";
 import { startFakeDiscord } from "./fake-discord.mjs";
 
+export { Ipc };
+
 const ROOT = resolve(import.meta.dirname, "../..");
 const TOOLS = ["read", "write", "edit", "bash", "terminal", "coding", "codemode", "browser", "vault", "question", "discord", "create_file", "create_pdf", "publish_file"];
-
-function sleep(ms) {
-  return new Promise((done) => setTimeout(done, ms));
-}
-
-export class Ipc {
-  constructor(socket) {
-    this.socket = socket;
-    this.buffer = "";
-    this.nextId = 1;
-    this.pending = new Map();
-    socket.setEncoding("utf8");
-    socket.on("data", (chunk) => {
-      this.buffer += chunk;
-      let index;
-      while ((index = this.buffer.indexOf("\n")) >= 0) {
-        const raw = this.buffer.slice(0, index).trim();
-        this.buffer = this.buffer.slice(index + 1);
-        if (!raw) continue;
-        let frame;
-        try {
-          frame = JSON.parse(raw);
-        } catch {
-          continue;
-        }
-        if (frame.event) continue;
-        const pending = this.pending.get(String(frame.id));
-        if (!pending) continue;
-        this.pending.delete(String(frame.id));
-        if (frame.ok) pending.resolve(frame.result);
-        else pending.reject(new Error(frame.error?.message ?? "ipc error"));
-      }
-    });
-  }
-  static async connect(path, timeoutMs = 20_000) {
-    const deadline = Date.now() + timeoutMs;
-    for (;;) {
-      try {
-        const socket = connect(path);
-        await new Promise((done, fail) => {
-          socket.once("connect", done);
-          socket.once("error", fail);
-        });
-        return new Ipc(socket);
-      } catch (error) {
-        if (Date.now() > deadline) throw error;
-        await sleep(150);
-      }
-    }
-  }
-  request(method, params = {}) {
-    const id = String(this.nextId++);
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.socket.write(JSON.stringify({ id, method, params }) + "\n");
-    });
-  }
-  close() {
-    this.socket.destroy();
-  }
-}
 
 async function writeAgent(home, agent, defaultBot) {
   const dir = resolve(home, "agents", agent.id);
@@ -102,45 +43,19 @@ async function writeAgent(home, agent, defaultBot) {
   await writeFile(resolve(dir, "SOUL.md"), agent.soulMd ?? "# Who you are\n\n" + agent.name + ".\n");
 }
 
-async function writeTelegramRegistry(home, bots, owner) {
+async function writeBotRegistry(home, platform, bots, owner) {
+  const botEntry = (bot) =>
+    platform === "discord"
+      ? { label: bot.label, token: bot.token, applicationId: bot.applicationId ?? "app-" + bot.label, botId: String(bot.id), username: bot.username, enabled: true }
+      : { label: bot.label, token: bot.token, botId: String(bot.id), username: bot.username, enabled: true };
   await writeFile(
-    resolve(home, "secrets", "telegram.json"),
-    JSON.stringify(
-      {
-        version: 1,
-        default: bots[0].label,
-        bots: bots.map((bot) => ({ label: bot.label, token: bot.token, botId: String(bot.id), username: bot.username, enabled: true })),
-      },
-      null,
-      2,
-    ) + "\n",
+    resolve(home, "secrets", platform + ".json"),
+    JSON.stringify({ version: 1, default: bots[0].label, bots: bots.map(botEntry) }, null, 2) + "\n",
     { mode: 0o600 },
   );
-  await mkdir(resolve(home, "telegram"), { recursive: true, mode: 0o700 });
+  await mkdir(resolve(home, platform), { recursive: true, mode: 0o700 });
   await writeFile(
-    resolve(home, "telegram", "users.json"),
-    JSON.stringify({ owner, users: [{ id: owner, role: "owner", addedAt: Date.now() }], pending: [] }, null, 2) + "\n",
-    { mode: 0o600 },
-  );
-}
-
-async function writeDiscordRegistry(home, bots, owner) {
-  await writeFile(
-    resolve(home, "secrets", "discord.json"),
-    JSON.stringify(
-      {
-        version: 1,
-        default: bots[0].label,
-        bots: bots.map((bot) => ({ label: bot.label, token: bot.token, applicationId: bot.applicationId ?? ("app-" + bot.label), botId: String(bot.id), username: bot.username, enabled: true })),
-      },
-      null,
-      2,
-    ) + "\n",
-    { mode: 0o600 },
-  );
-  await mkdir(resolve(home, "discord"), { recursive: true, mode: 0o700 });
-  await writeFile(
-    resolve(home, "discord", "users.json"),
+    resolve(home, platform, "users.json"),
     JSON.stringify({ owner, users: [{ id: owner, role: "owner", addedAt: Date.now() }], pending: [] }, null, 2) + "\n",
     { mode: 0o600 },
   );
@@ -150,6 +65,13 @@ function defaultBots(platform) {
   return platform === "discord"
     ? [{ label: "main", username: "durabot", id: "9001", token: "discord-test-token", applicationId: "app-main" }]
     : [{ label: "main", username: "mainbot", id: 1001, token: "1001:test-token" }];
+}
+
+/** Pure span summarizer (exported for the assert-based self-check; spanSummary delegates). */
+export function summarizeSpans(spanList) {
+  const byCategory = {};
+  for (const span of spanList) byCategory[span.category] = (byCategory[span.category] ?? 0) + span.ms;
+  return { spans: [...spanList], byCategory };
 }
 
 export async function startHarness(options = {}) {
@@ -169,10 +91,10 @@ export async function startHarness(options = {}) {
 
   await mkdir(resolve(home, "secrets"), { recursive: true, mode: 0o700 });
   if (platform === "telegram" || otherPlatform === "telegram") {
-    await writeTelegramRegistry(home, platform === "telegram" ? bots : otherBots, owner);
+    await writeBotRegistry(home, "telegram", platform === "telegram" ? bots : otherBots, owner);
   }
   if (platform === "discord" || otherPlatform === "discord") {
-    await writeDiscordRegistry(home, platform === "discord" ? bots : otherBots, owner);
+    await writeBotRegistry(home, "discord", platform === "discord" ? bots : otherBots, owner);
   }
 
   const agents = options.agents ?? [{ id: "helper", name: "Helper" }];
@@ -234,6 +156,33 @@ export async function startHarness(options = {}) {
   let log = "";
   const readyPath = resolve(home, "run", "ready.json");
 
+  // Wall-time span breakdown (measurement only, no behavior change). Categories, all Date.now().
+  // Bounds-only by design: the harness cannot see daemon internals, so "ipc" and "wait" spans
+  // bound server time (LLM/stream + SQLite/JSON IO) without splitting it. Splitting LLM vs
+  // storage needs daemon-side timing, which would change daemon behavior and is out of scope.
+  // - "boot": daemon spawn-to-ready (local process start).
+  // - "ipc": harness<->daemon socket round-trips (upper bound, includes server-side work).
+  // - "wait": waitFor polls (model/stream + storage + transport, server-side; bounds only).
+  // - "transport": fake Bot API inject calls (transport edge, harness side).
+  const spans = [];
+  const timed = async (category, label, fn) => {
+    const start = Date.now();
+    try {
+      return await fn();
+    } finally {
+      spans.push({ category, label, ms: Date.now() - start });
+    }
+  };
+  const spanSummary = () => summarizeSpans(spans);
+  // Time IPC round-trips without changing call semantics: same promise, same rejection.
+  const instrument = (target) => {
+    if (target.__timed) return target;
+    const inner = target.request.bind(target);
+    target.request = (method, params) => timed("ipc", method, () => inner(method, params));
+    target.__timed = true;
+    return target;
+  };
+
   /**
    * Start the daemon against `home` and wait for its ready file.
    *
@@ -278,11 +227,21 @@ export async function startHarness(options = {}) {
     }
   };
 
-  await launch();
+  await timed("boot", "daemon launch", launch);
 
-  let client = await Ipc.connect(resolve(home, "run", "daemon.sock"));
+  let client = instrument(await Ipc.connect(resolve(home, "run", "daemon.sock")));
 
-  const send = (label, update) => fake.inject(label, update);
+  // All harness-side injects go through here so the "transport" span is complete on both
+  // platforms. Scenarios calling h.fake.inject directly bypass timing: their injects stay
+  // outside the breakdown (documented bounds-only gap, not a behavior change).
+  const send = (label, ...args) => {
+    const start = Date.now();
+    try {
+      return fake.inject(label, ...args);
+    } finally {
+      spans.push({ category: "transport", label: "inject", ms: Date.now() - start });
+    }
+  };
   const messageId = { value: 1 };
   const text = (label, chatId, messageText, extra = {}) => {
     const id = messageId.value++;
@@ -304,7 +263,7 @@ export async function startHarness(options = {}) {
   const discordAuthor = (id = owner, bot = false) => ({ id, username: id === owner ? "owner" : "user-" + id, bot });
   const discordMessage = (label, channelId, content, extra = {}) => {
     const id = "m" + discordNext.value++;
-    fake.inject(label, "MESSAGE_CREATE", {
+    send(label, "MESSAGE_CREATE", {
       id,
       channel_id: channelId,
       ...(extra.guildId === false ? {} : { guild_id: extra.guildId ?? "g1" }),
@@ -320,47 +279,40 @@ export async function startHarness(options = {}) {
   };
   const discordDM = (label, content, extra = {}) => discordMessage(label, "dm-" + owner, content, { ...extra, guildId: false });
   const discordThreadMessage = (label, threadId, content, extra = {}) => discordMessage(label, threadId, content, extra);
-  const discordSlash = (label, name, options = [], extra = {}) => {
+  const discordInteract = (label, type, data, extra = {}, channel) => {
     const id = "i" + discordNext.value++;
-    fake.inject(label, "INTERACTION_CREATE", {
+    const channelId = extra.channelId ?? channel;
+    send(label, "INTERACTION_CREATE", {
       id,
       application_id: extra.applicationId ?? "app-main",
-      type: 2,
-      data: { name, options },
-      channel_id: extra.channelId ?? "c1",
+      type,
+      data,
+      channel_id: channelId,
       guild_id: extra.guildId ?? "g1",
       member: { user: discordAuthor(extra.userId ?? owner), roles: [] },
       token: "itok-" + id,
+      ...(type === 3
+        ? { message: { id: extra.messageId ?? "m1", channel_id: channelId, author: { id: "9001", username: "durabot", bot: true }, content: "", type: 0, attachments: [], timestamp: new Date().toISOString() } }
+        : {}),
     });
     return id;
   };
-  const discordClick = (label, customId, extra = {}) => {
-    const id = "i" + discordNext.value++;
-    fake.inject(label, "INTERACTION_CREATE", {
-      id,
-      application_id: extra.applicationId ?? "app-main",
-      type: 3,
-      data: { custom_id: customId, component_type: 2 },
-      channel_id: extra.channelId ?? "dm-" + owner,
-      guild_id: extra.guildId ?? "g1",
-      member: { user: discordAuthor(extra.userId ?? owner), roles: [] },
-      token: "itok-" + id,
-      message: { id: extra.messageId ?? "m1", channel_id: extra.channelId ?? "dm-" + owner, author: { id: "9001", username: "durabot", bot: true }, content: "", type: 0, attachments: [], timestamp: new Date().toISOString() },
-    });
-    return id;
-  };
+  const discordSlash = (label, name, options = [], extra = {}) => discordInteract(label, 2, { name, options }, extra, "c1");
+  const discordClick = (label, customId, extra = {}) =>
+    discordInteract(label, 3, { custom_id: customId, component_type: 2 }, extra, "dm-" + owner);
 
   // `await` the predicate: an async one used to resolve to a Promise, which is always truthy, so every
   // `waitFor(async () => …)` returned on the first tick and asserted nothing.
-  const waitFor = async (predicate, timeoutMs = 25_000, describe = "condition") => {
-    const until = Date.now() + timeoutMs;
-    while (Date.now() < until) {
-      const hit = await predicate();
-      if (hit) return hit;
-      await sleep(100);
-    }
-    throw new Error("timed out waiting for " + describe + "\n" + log.split("\n").slice(-15).join("\n"));
-  };
+  const waitFor = async (predicate, timeoutMs = 25_000, describe = "condition") =>
+    timed("wait", describe, async () => {
+      const until = Date.now() + timeoutMs;
+      while (Date.now() < until) {
+        const hit = await predicate();
+        if (hit) return hit;
+        await sleep(100);
+      }
+      throw new Error("timed out waiting for " + describe + "\n" + log.split("\n").slice(-15).join("\n"));
+    });
 
   return {
     home,
@@ -382,11 +334,14 @@ export async function startHarness(options = {}) {
     discordSlash,
     discordClick,
     waitFor,
+    spans,
+    timed,
+    spanSummary,
     /** Replace the process, keep the home: the durable run and the transport state must survive it. */
     restart: async (options = {}) => {
       client.close();
-      await launch(options);
-      client = await Ipc.connect(resolve(home, "run", "daemon.sock"));
+      await timed("boot", "daemon relaunch", () => launch(options));
+      client = instrument(await Ipc.connect(resolve(home, "run", "daemon.sock")));
       return client;
     },
     stop: async () => {

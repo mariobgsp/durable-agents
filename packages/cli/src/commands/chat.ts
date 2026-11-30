@@ -1,6 +1,6 @@
 import { type Parsed, has, subArgs } from "../args.ts";
 import { fail, json, paint, print, table } from "../output.ts";
-import { DaemonClient, connectOrUndefined } from "../client.ts";
+import { DaemonClient, daemonCall } from "../client.ts";
 import { startDetached } from "./start.ts";
 import { runStop } from "./stop.ts";
 import {
@@ -34,13 +34,8 @@ async function readiness(platform: ChatPlatform): Promise<{ ready: boolean; deta
 }
 
 async function daemonStatus(): Promise<Record<string, unknown> | undefined> {
-  const client = await connectOrUndefined();
-  if (!client) return undefined;
-  try {
-    return await client.request("status");
-  } finally {
-    client.close();
-  }
+  const daemon = await daemonCall<Record<string, unknown>>("status");
+  return daemon.called ? daemon.result : undefined;
 }
 
 export async function runChat(parsed: Parsed): Promise<void> {

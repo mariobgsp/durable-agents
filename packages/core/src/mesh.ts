@@ -577,30 +577,32 @@ export const meshService = {
     const inbound = await inboundOf(input.conversationId);
     const resolved = await resolveTargets(input.targets, sender, MAX_MESSAGE_TARGETS);
     const batchId = input.taskId;
-    const links: MeshLink[] = [];
-    const results: MeshTargetResult[] = [];
-    for (const target of resolved) {
-      if ("reason" in target) {
-        results.push(refusal(target.target, target.reason));
-        continue;
-      }
-      try {
-        const outcome = await messageTarget({
-          sender,
-          fromThreadId: input.conversationId,
-          target: target.agentId,
-          text,
-          ...(input.threadId ? { threadId: input.threadId } : {}),
-          inbound,
-          taskId: batchId,
-          batchId,
-        });
-        results.push(outcome.result);
-        if (outcome.link) links.push(outcome.link);
-      } catch (error) {
-        results.push(refusal(target.agentId, "delivery failed: " + String(error).slice(0, 200)));
-      }
-    }
+    // Targets are independent inbox threads, so deliver together like delegate() does;
+    // Promise.all keeps the results in target order. Duplicate targets never reach this fan-out
+    // (resolveTargets dedupes by agent id), and inbox creation is serialized per key by threadFor.
+    const outcomes = await Promise.all(
+      resolved.map(async (target): Promise<{ result: MeshTargetResult; link?: MeshLink }> => {
+        if ("reason" in target) return { result: refusal(target.target, target.reason) };
+        try {
+          return await messageTarget({
+            sender,
+            fromThreadId: input.conversationId,
+            target: target.agentId,
+            text,
+            ...(input.threadId ? { threadId: input.threadId } : {}),
+            inbound,
+            taskId: batchId,
+            batchId,
+          });
+        } catch (error) {
+          return {
+            result: refusal(target.agentId, "delivery failed: " + String(error).slice(0, 200)),
+          };
+        }
+      }),
+    );
+    const links = outcomes.flatMap((outcome) => (outcome.link ? [outcome.link] : []));
+    const results = outcomes.map((outcome) => outcome.result);
     await appendLinks(links);
     // Only start the waiters after the links are durable: an instant answer must not update a link that is
     // not stored yet.

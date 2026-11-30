@@ -145,6 +145,7 @@ export class DiscordRuntime {
   private state!: DiscordState;
   private readonly handles = new Map<string, BotHandle>();
   private readonly seen = new Map<string, number>();
+  private lastSeenSweep = 0;
   private readonly questions = new Map<string, PendingQuestion>();
   private readonly confirmations = new Map<string, PendingConfirmation>();
   private readonly channelCache = new Map<string, { channel: DiscordChannel; at: number }>();
@@ -352,9 +353,13 @@ export class DiscordRuntime {
   private async handleMessage(handle: BotHandle, message: DiscordMessage): Promise<void> {
     if (!message?.author || message.author.bot || message.webhook_id) return;
     if (this.seen.has(message.id)) return;
-    this.seen.set(message.id, Date.now());
-    if (this.seen.size > SEEN_LIMIT) {
-      const cutoff = Date.now() - 86_400_000;
+    const now = Date.now();
+    this.seen.set(message.id, now);
+    // Same expiry rule (entries older than a day go); the sweep runs at most once an hour once the map
+    // is big, instead of walking thousands of entries on every message while nothing is expiring.
+    if (this.seen.size > SEEN_LIMIT && now - this.lastSeenSweep > 3_600_000) {
+      this.lastSeenSweep = now;
+      const cutoff = now - 86_400_000;
       for (const [id, at] of this.seen) if (at < cutoff) this.seen.delete(id);
     }
     const userId = message.author.id;

@@ -2,12 +2,25 @@ import type { RoomMode } from "./rooms.ts";
 
 export type RoomTargets = { targets: string[]; mentioned: string[]; reason: string };
 
+const mentionCache = new Map<string, RegExp>();
+
 function mentionPattern(id: string): RegExp {
-  return new RegExp("@" + id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![a-z0-9-])", "i");
+  // Compiled once per id: mentionsIn runs per message and per agent answer, and
+  // recompiling the same pattern each time is pure redundant parsing. The regex
+  // for an id is deterministic, so the cached pattern matches exactly the same.
+  // Ids are room-member slugs in practice, so the map stays tiny.
+  let pattern = mentionCache.get(id);
+  if (!pattern) {
+    pattern = new RegExp("@" + id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![a-z0-9-])", "i");
+    mentionCache.set(id, pattern);
+  }
+  return pattern;
 }
 
 /** Every member mentioned with @id in the text. */
 export function mentionsIn(text: string, members: readonly string[]): string[] {
+  // Every pattern starts with a literal @, so text without one cannot mention anyone.
+  if (!text.includes("@") || members.length === 0) return [];
   return members.filter((member) => mentionPattern(member).test(text));
 }
 

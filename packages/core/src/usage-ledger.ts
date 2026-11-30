@@ -1,5 +1,6 @@
 import { appendFile, readFile } from "node:fs/promises";
 import type { Usage } from "@earendil-works/pi-ai";
+import { log } from "./logger.ts";
 import { usageLedgerPath } from "./paths.ts";
 
 /**
@@ -70,6 +71,10 @@ export async function recordStatelessUsage(event: {
   usage: Usage;
   at?: number;
 }): Promise<void> {
+  // Wall-time span (measurement only): the append is one line under a process-wide lock,
+  // so the profile can split ledger IO from the model call it accounts for.
+  const started = Date.now();
+  try {
   const line: StatelessUsageEvent = {
     at: typeof event.at === "number" && Number.isFinite(event.at) ? event.at : Date.now(),
     source: event.source,
@@ -85,6 +90,9 @@ export async function recordStatelessUsage(event: {
       console.warn("could not record stateless usage: " + String(error));
     }
   });
+  } finally {
+    log.debug("io.span", { span: "usage-ledger.append", ms: Date.now() - started });
+  }
 }
 
 /** Every readable event, oldest first. Malformed lines are skipped rather than breaking the report. */
