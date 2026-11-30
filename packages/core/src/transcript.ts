@@ -8,15 +8,9 @@ const BUILTIN_ROLES: Record<string, WireRole> = {
   "pi.assistant": "assistant",
 };
 
-function textProp(source: unknown): string | undefined {
-  if (typeof source !== "object" || source === null || !("text" in source)) return undefined;
-  const value: unknown = source.text;
-  return typeof value === "string" ? value : undefined;
-}
-
-function authorProp(source: unknown): string | undefined {
-  if (typeof source !== "object" || source === null || !("author" in source)) return undefined;
-  const value: unknown = source.author;
+function stringProp(source: unknown, key: "text" | "author"): string | undefined {
+  if (typeof source !== "object" || source === null || !(key in source)) return undefined;
+  const value: unknown = (source as Record<string, unknown>)[key];
   return typeof value === "string" ? value : undefined;
 }
 
@@ -29,7 +23,7 @@ function textOf(value: unknown): string {
       .filter((part) => part.length > 0)
       .join("\n");
   }
-  return textProp(value) ?? "";
+  return stringProp(value, "text") ?? "";
 }
 
 function textOfMessage(message: unknown): string {
@@ -54,7 +48,8 @@ type AssistantLike = {
   durationMs?: unknown;
 };
 
-function numberOf(value: unknown): number {
+/** Finite numbers only; every usage/timestamp read in this module goes through here. */
+export function numberOf(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 }
 
@@ -99,20 +94,22 @@ function addUsage(target: WireUsage, usage: WireUsage | undefined): void {
   target.cost += usage.cost;
 }
 
-function firstMessage(entry: EntryRecord): unknown {
-  return Array.isArray(entry.model) ? entry.model[0] : undefined;
+/** The first model message of an entry, when the entry carries one. Shared with live/usage reads. */
+export type ModelMessage = Record<string, unknown>;
+
+export function firstModelMessage(entry: EntryRecord): ModelMessage | undefined {
+  const message = Array.isArray(entry.model) ? entry.model[0] : undefined;
+  return message && typeof message === "object" ? (message as ModelMessage) : undefined;
 }
 
 function assistantInfoOf(entry: EntryRecord): AssistantLike | undefined {
   if (entry.kind !== "pi.assistant") return undefined;
-  const message = firstMessage(entry);
-  return message && typeof message === "object" ? (message as AssistantLike) : undefined;
+  const message = firstModelMessage(entry);
+  return message ? (message as AssistantLike) : undefined;
 }
 
 function messageTimestampOf(entry: EntryRecord): number {
-  const message = firstMessage(entry);
-  if (!message || typeof message !== "object") return 0;
-  const timestamp = (message as { timestamp?: unknown }).timestamp;
+  const timestamp = firstModelMessage(entry)?.timestamp;
   return typeof timestamp === "number" && Number.isFinite(timestamp) ? timestamp : 0;
 }
 
@@ -247,7 +244,7 @@ export function entryToMsg(entry: EntryRecord): WireMsg | null {
   // A completed group run is written as one entry: the UI shows one line, and the session total can sum it.
   if (entry.kind === "room.usage") {
     const data = entry.data as { text?: unknown; run?: unknown } | undefined;
-    const text = textProp(data) ?? "Group run completed";
+    const text = stringProp(data, "text") ?? "Group run completed";
     const run = runOf(data?.run);
     return {
       id: String(entry.id),
@@ -269,10 +266,10 @@ export function entryToMsg(entry: EntryRecord): WireMsg | null {
     return {
       id: String(entry.id),
       role: "assistant",
-      text: textProp(data) ?? "Generated file",
+      text: stringProp(data, "text") ?? "Generated file",
       ts: 0,
       kind: entry.kind,
-      author: authorProp(data) ?? null,
+      author: stringProp(data, "author") ?? null,
       artifacts,
       data: entry.data ?? null,
     };
@@ -280,8 +277,8 @@ export function entryToMsg(entry: EntryRecord): WireMsg | null {
 
   const builtin = BUILTIN_ROLES[entry.kind];
   const data: unknown = entry.data;
-  const author = authorProp(data) ?? null;
-  const appText = textProp(data) ?? "";
+  const author = stringProp(data, "author") ?? null;
+  const appText = stringProp(data, "text") ?? "";
 
   // A user message, in one shape: chat.user (what this app writes) and the pi.user entries written
   // before it existed both normalize through the same reader, so the bubble is rendered once. An
@@ -416,7 +413,7 @@ export function entriesToMsgs(entries: readonly EntryRecord[]): WireMsg[] {
     }
 
     if (entry.kind === "pi.tool-result") {
-      const result = firstMessage(entry) as { durationMs?: unknown; timestamp?: unknown } | undefined;
+      const result = firstModelMessage(entry);
       if (open) {
         const toolMs = typeof result?.durationMs === "number" ? Math.max(0, result.durationMs) : 0;
         open.workMs = Math.max(open.workMs, toolMs);

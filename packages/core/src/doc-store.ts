@@ -179,9 +179,11 @@ export async function writeDoc(input: WriteDocInput): Promise<WriteDocResult> {
     const entries = (await readdir(dir))
       .filter((name) => name.startsWith(DOC_FILE[input.doc].replace(".md", "") + "."))
       .sort();
+    const prune: Promise<unknown>[] = [];
     for (const old of entries.slice(0, Math.max(0, entries.length - HISTORY_KEEP))) {
-      await rm(resolve(dir, old), { force: true }).catch(() => undefined);
+      prune.push(rm(resolve(dir, old), { force: true }).catch(() => undefined));
     }
+    await Promise.all(prune);
   }
 
   const tmp = path + ".tmp";
@@ -207,16 +209,14 @@ export async function docHistory(agentId: string, doc: DocName): Promise<History
   const dir = historyDir(agentId);
   const prefix = DOC_FILE[doc].replace(".md", "") + ".";
   const names = await readdir(dir).catch(() => []);
-  const entries: HistoryEntry[] = [];
-  for (const name of names.filter((entry) => entry.startsWith(prefix)).sort()) {
-    const info = await stat(resolve(dir, name)).catch(() => undefined);
-    entries.push({
-      file: resolve(dir, name),
-      timestamp: name.slice(prefix.length).replace(/\.md$/, ""),
-      bytes: info?.size ?? 0,
-    });
-  }
-  return entries;
+  const kept = names.filter((entry) => entry.startsWith(prefix)).sort();
+  // Sizes are independent; stat them together instead of one at a time.
+  const infos = await Promise.all(kept.map((name) => stat(resolve(dir, name)).catch(() => undefined)));
+  return kept.map((name, index) => ({
+    file: resolve(dir, name),
+    timestamp: name.slice(prefix.length).replace(/\.md$/, ""),
+    bytes: infos[index]?.size ?? 0,
+  }));
 }
 
 /** Restore one history entry by its timestamp (the part of the file name before .md). */

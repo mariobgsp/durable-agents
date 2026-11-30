@@ -68,7 +68,23 @@ fn bench(n: usize) {
         println!("bench: FAIL recall: {} hits", hits.len());
         std::process::exit(1);
     }
-    println!("bench: synced={n} sync_ms={sync_ms} recall_ms={recall_ms} hits={}", hits.len());
+    println!("bench: synced={n} sync_ms={sync_ms} sync_avg_us={} recall_ms={recall_ms} hits={} peak_rss_kb={}",
+        sync_ms as f64 * 1000.0 / n as f64, hits.len(), peak_rss_kb());
+}
+
+/// Peak resident set size so far, for the memory baseline. Linux-only; "unknown" elsewhere.
+/// shortcut: VmHWM from /proc, upgrade to getrusage if the bench ever leaves Linux.
+fn peak_rss_kb() -> String {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmHWM:") {
+            let digits: String = rest.chars().filter(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return digits;
+            }
+        }
+    }
+    "unknown".to_string()
 }
 
 fn serve_stdio() {

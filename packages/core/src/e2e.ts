@@ -33,8 +33,12 @@ export type E2EStep = {
 
 let handle: FauxProviderHandle | undefined;
 
+/** Wall-time cost of the last faux provider registration, so the profile can split calibration from use. */
+let calibrationMs = 0;
+
 export function enableE2E(): void {
   if (handle) return;
+  const started = Date.now();
   handle = fauxProvider({
     provider: E2E_PROVIDER,
     // Stream at a realistic pace: an instant answer would never appear as a committed partial, so the
@@ -64,6 +68,7 @@ export function enableE2E(): void {
   });
   models.clearProviders();
   models.setProvider(handle.provider);
+  calibrationMs = Date.now() - started;
 }
 
 export function setE2EScript(steps: readonly E2EStep[]): void {
@@ -106,9 +111,9 @@ export function enableBench(): void {
   handle.setResponses(Array.from({ length: 200 }, () => factory));
 }
 
-export function e2eState(): { callCount: number; pending: number } {
-  if (!handle) return { callCount: 0, pending: 0 };
-  return { callCount: handle.state.callCount, pending: handle.getPendingResponseCount() };
+export function e2eState(): { callCount: number; pending: number; calibrationMs: number } {
+  if (!handle) return { callCount: 0, pending: 0, calibrationMs };
+  return { callCount: handle.state.callCount, pending: handle.getPendingResponseCount(), calibrationMs };
 }
 
 /** Text of a content value: a string, one block, or a list of blocks. */

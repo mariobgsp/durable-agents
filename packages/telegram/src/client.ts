@@ -277,7 +277,8 @@ export class BotApi {
   async sendDocument(chatId: number | string, name: string, mimeType: string, bytes: Uint8Array, caption?: string, threadId?: number): Promise<TgMessage> {
     const form = new FormData();
     form.append("chat_id", String(chatId));
-    const part = new Uint8Array(bytes).slice().buffer as ArrayBuffer;
+    // A view over the exact bytes, not a copy: Blob snapshots the viewed range either way.
+    const part: Uint8Array<ArrayBuffer> = new Uint8Array(bytes.buffer as ArrayBuffer, bytes.byteOffset, bytes.byteLength);
     form.append("document", new Blob([part], { type: mimeType }), name);
     if (caption) form.append("caption", caption.slice(0, 1000));
     if (threadId) form.append("message_thread_id", String(threadId));

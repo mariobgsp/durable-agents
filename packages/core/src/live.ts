@@ -1,5 +1,6 @@
 import type { EntryRecord, TaskId } from "@earendil-works/pi-durable";
 import type { RunPhase, WireActivity, WireTool } from "./wire.ts";
+import { firstModelMessage } from "./transcript.ts";
 
 /**
  * Everything read out of `pi.live` and `pi.inbox`, in one module.
@@ -46,18 +47,36 @@ function liveDoc(view: LiveView): LiveDoc | undefined {
   return view.docs["pi.live"] as LiveDoc | undefined;
 }
 
-/** Text of the assistant message in flight, from the committed partial in `pi.live`. */
-export function liveText(view: LiveView): string {
+/** One pass over the generation content: `liveText`, `liveThinking` and `partialHasBlock` each used to
+ * scan it separately on every publish, so a long partial paid for three walks per update. */
+type ContentScan = { text: string; thinking: string; hasText: boolean; hasThinking: boolean };
+
+function scanContent(view: LiveView): ContentScan {
   const content = liveDoc(view)?.generation?.message?.content;
-  if (!Array.isArray(content)) return "";
   let text = "";
+  let thinking = "";
+  let hasText = false;
+  let hasThinking = false;
+  if (!Array.isArray(content)) return { text, thinking, hasText, hasThinking };
   for (const block of content) {
-    if (block && typeof block === "object") {
-      const value = (block as { text?: unknown }).text;
-      if (typeof value === "string") text += value;
+    if (!block || typeof block !== "object") continue;
+    const typed = block as { type?: unknown; text?: unknown; thinking?: unknown };
+    // `liveText` reads `.text` off any object block, while the phase check only counts `type: "text"`.
+    if (typeof typed.text === "string") {
+      text += typed.text;
+      if (typed.type === "text" && typed.text.trim().length > 0) hasText = true;
+    }
+    if (typed.type === "thinking" && typeof typed.thinking === "string") {
+      if (typed.thinking.trim()) thinking = typed.thinking;
+      if (typed.thinking.trim().length > 0) hasThinking = true;
     }
   }
-  return text;
+  return { text, thinking, hasText, hasThinking };
+}
+
+/** Text of the assistant message in flight, from the committed partial in `pi.live`. */
+export function liveText(view: LiveView): string {
+  return scanContent(view).text;
 }
 
 /** Trim to a single line of at most `words` words and `chars` characters. */
@@ -80,27 +99,22 @@ export function shorten(text: string, words = 10, chars = 80): string {
  * spinner that says "thinking" and nothing else.
  */
 export function liveThinking(view: LiveView, words = 10): string {
-  const content = liveDoc(view)?.generation?.message?.content;
-  if (!Array.isArray(content)) return "";
-  let text = "";
-  for (const block of content) {
-    if (!block || typeof block !== "object") continue;
-    const typed = block as { type?: unknown; thinking?: unknown };
-    if (typed.type !== "thinking" || typeof typed.thinking !== "string") continue;
-    if (typed.thinking.trim()) text = typed.thinking;
-  }
-  return shorten(text, words);
+  return shorten(scanContent(view).thinking, words);
 }
 
 /** A tool call as the model issued it: the arguments live in its assistant entry, not in the live slot. */
 type IssuedCall = { name: string; args: Record<string, unknown> };
 
-function issuedCalls(entries: readonly EntryRecord[]): Map<string, IssuedCall> {
-  const calls = new Map<string, IssuedCall>();
-  for (const entry of entries) {
-    if (entry.kind !== "pi.assistant") continue;
-    const message = Array.isArray(entry.model) ? entry.model[0] : undefined;
-    const content = (message as { content?: unknown } | undefined)?.content;
+/** Last scan, so the per-publish `liveTools` call only walks newly appended entries. Entries are an
+ * append-only log: a longer array with the same first and last id keeps its prefix, anything else
+ * rebuilds from scratch, so the returned map is always exactly what a full scan would produce. */
+let issuedMemo: { entries: readonly EntryRecord[]; firstId: unknown; lastId: unknown; calls: Map<string, IssuedCall>; scanned: number } | undefined;
+
+function scanIssued(entries: readonly EntryRecord[], calls: Map<string, IssuedCall>, from: number): void {
+  for (let index = from; index < entries.length; index += 1) {
+    const entry = entries[index];
+    if (!entry || entry.kind !== "pi.assistant") continue;
+    const content = (firstModelMessage(entry) as { content?: unknown } | undefined)?.content;
     if (!Array.isArray(content)) continue;
     for (const block of content) {
       if (!block || typeof block !== "object") continue;
@@ -110,6 +124,22 @@ function issuedCalls(entries: readonly EntryRecord[]): Map<string, IssuedCall> {
       calls.set(typed.id, { name: typed.name, args });
     }
   }
+}
+
+function issuedCalls(entries: readonly EntryRecord[]): Map<string, IssuedCall> {
+  const firstId = entries.length > 0 ? (entries[0] as { id?: unknown }).id : undefined;
+  const lastId = entries.length > 0 ? (entries[entries.length - 1] as { id?: unknown }).id : undefined;
+  if (issuedMemo && issuedMemo.entries === entries && issuedMemo.firstId === firstId && issuedMemo.lastId === lastId && entries.length >= issuedMemo.calls.size) {
+    const from = issuedMemo.scanned;
+    if (from <= entries.length) {
+      scanIssued(entries, issuedMemo.calls, from);
+      issuedMemo.scanned = entries.length;
+      return issuedMemo.calls;
+    }
+  }
+  const calls = new Map<string, IssuedCall>();
+  scanIssued(entries, calls, 0);
+  issuedMemo = { entries, firstId, lastId, calls, scanned: entries.length } as typeof issuedMemo;
   return calls;
 }
 
@@ -173,16 +203,8 @@ export function toolSummary(name: string, args: Record<string, unknown>): string
 }
 
 /** Whether the partial carries a non-empty block of this type. */
-function partialHasBlock(view: LiveView, type: "text" | "thinking"): boolean {
-  const content = liveDoc(view)?.generation?.message?.content;
-  if (!Array.isArray(content)) return false;
-  return content.some((block) => {
-    if (!block || typeof block !== "object") return false;
-    const typed = block as { type?: unknown; text?: unknown; thinking?: unknown };
-    if (typed.type !== type) return false;
-    const value = type === "text" ? typed.text : typed.thinking;
-    return typeof value === "string" && value.trim().length > 0;
-  });
+function partialHasBlock(scan: ContentScan, type: "text" | "thinking"): boolean {
+  return type === "text" ? scan.hasText : scan.hasThinking;
 }
 
 function errorDiagnostic(value: unknown): boolean {
@@ -273,24 +295,28 @@ export function runTaskId(view: LiveView): TaskId | undefined {
 export function liveActivity(view: LiveView, input: { runStart: number | null }): WireActivity {
   const live = liveDoc(view);
   const calls = liveTools(view);
-  const counts = {
-    pending: calls.filter((call) => call.status === "pending").length,
-    running: calls.filter((call) => call.status === "running").length,
-    done: calls.filter((call) => call.status === "done").length,
-    nested: calls.reduce((total, call) => total + (call.nested ?? 0), 0),
-  };
+  const scan = scanContent(view);
+  const counts = { pending: 0, running: 0, done: 0, nested: 0 };
+  let openCalls = false;
+  for (const call of calls) {
+    if (call.status === "pending") counts.pending += 1;
+    else if (call.status === "running") counts.running += 1;
+    else counts.done += 1;
+    counts.nested += call.nested ?? 0;
+    if (call.status !== "done") openCalls = true;
+  }
 
   let phase: RunPhase | null = null;
   if (Array.isArray(live?.compactions) && live.compactions.length > 0) phase = "compacting";
   else if (live?.generation?.retry !== undefined) phase = "retrying";
-  else if (calls.some((call) => call.status !== "done")) phase = "tool";
-  else if (partialHasBlock(view, "text")) phase = "writing";
-  else if (partialHasBlock(view, "thinking")) phase = "thinking";
+  else if (openCalls) phase = "tool";
+  else if (partialHasBlock(scan, "text")) phase = "writing";
+  else if (partialHasBlock(scan, "thinking")) phase = "thinking";
   else if (live?.run !== undefined) phase = "starting";
 
   const attempt = live?.generation?.attempt;
   const retryAt = live?.generation?.retry?.at;
-  const thinking = liveThinking(view);
+  const thinking = shorten(scan.thinking);
   return {
     phase,
     since: phase === null ? null : input.runStart,

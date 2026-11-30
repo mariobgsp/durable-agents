@@ -1,5 +1,5 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { atomicWriteJson, createSaveQueue } from "../../core/src/bot-shared.ts";
+import { readJsonFile } from "../../core/src/store-utils.ts";
 import { discordStatePath } from "../../core/src/paths.ts";
 
 /**
@@ -41,7 +41,7 @@ export function emptyDiscordBotState(): DiscordBotState {
 
 export async function loadDiscordState(): Promise<DiscordState> {
   try {
-    const parsed = JSON.parse(await readFile(discordStatePath, "utf8")) as Partial<DiscordState>;
+    const parsed = (await readJsonFile(discordStatePath, {})) as Partial<DiscordState>;
     const bots: Record<string, DiscordBotState> = {};
     for (const [label, state] of Object.entries(parsed.bots ?? {})) {
       if (!state || typeof state !== "object") continue;
@@ -67,11 +67,7 @@ export async function loadDiscordState(): Promise<DiscordState> {
 }
 
 export async function saveDiscordState(state: DiscordState): Promise<void> {
-  await mkdir(dirname(discordStatePath), { recursive: true, mode: 0o700 });
-  const tmp = discordStatePath + ".tmp";
-  await writeFile(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
-  await chmod(tmp, 0o600);
-  await rename(tmp, discordStatePath);
+  await atomicWriteJson(discordStatePath, state);
 }
 
 export function discordStateFor(state: DiscordState, label: string): DiscordBotState {
@@ -81,8 +77,8 @@ export function discordStateFor(state: DiscordState, label: string): DiscordBotS
 
 /** DMs are keyed by user; guild conversations by channel or thread. */
 export function discordBindingKey(input: { guildId?: string; channelId: string; userId?: string; dm?: boolean }): string {
-  if (input.dm) return "dm:" + (input.userId ?? input.channelId);
-  return (input.guildId ?? "guild") + ":" + input.channelId;
+  if (input.dm) return `dm:${input.userId ?? input.channelId}`;
+  return `${input.guildId ?? "guild"}:${input.channelId}`;
 }
 
 /**
@@ -91,25 +87,15 @@ export function discordBindingKey(input: { guildId?: string; channelId: string; 
  * The mutators below are the only writers, so two of them next to each other cannot interleave two writes of
  * the same file and a burst costs one write. A caller that needs its change on disk awaits the promise.
  */
-let writing: Promise<void> = Promise.resolve();
-let scheduled = false;
+const queue = createSaveQueue();
 
 function scheduleSave(state: DiscordState): Promise<void> {
-  if (!scheduled) {
-    scheduled = true;
-    writing = writing
-      .then(async () => {
-        scheduled = false;
-        await saveDiscordState(state);
-      })
-      .catch(() => undefined);
-  }
-  return writing;
+  return queue.schedule(() => saveDiscordState(state));
 }
 
 /** Wait for every scheduled write to land. */
 export function flushDiscordState(): Promise<void> {
-  return writing;
+  return queue.flush();
 }
 
 /** Write what the state holds now, through the one queue. */

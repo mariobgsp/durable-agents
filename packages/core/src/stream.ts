@@ -25,6 +25,11 @@ export async function openEventStream(
 
   const watch = await conversation.watch(streamContext);
   const seen = new Set<string>();
+  // Entries are append-only, so each publish only walks the tail: the prefix is identical when the
+  // array still holds the same first and last id at the scanned boundary, otherwise a full rescan.
+  let scanned = 0;
+  let firstScannedId: string | undefined;
+  let lastScannedId: string | undefined;
   let partial = "";
   let activitySignature = "";
 
@@ -68,7 +73,17 @@ export async function openEventStream(
     // First, because the tail of this function returns early when only the status changed.
     await publishActivity(view);
     let assistantEntry = false;
-    for (const entry of view.entries) {
+    let start = 0;
+    if (scanned > 0 && view.entries.length >= scanned) {
+      const first = view.entries[0];
+      const boundary = view.entries[scanned - 1];
+      if (first && boundary && String(first.id) === firstScannedId && String(boundary.id) === lastScannedId) {
+        start = scanned;
+      }
+    }
+    for (let index = start; index < view.entries.length; index += 1) {
+      const entry = view.entries[index];
+      if (!entry) continue;
       const id = String(entry.id);
       if (seen.has(id)) continue;
       seen.add(id);
@@ -85,6 +100,11 @@ export async function openEventStream(
         assistantEntry = true;
         send({ type: "message-end", text: message?.text ?? "" });
       }
+    }
+    scanned = view.entries.length;
+    if (scanned > 0) {
+      firstScannedId = String(view.entries[0]?.id);
+      lastScannedId = String(view.entries[scanned - 1]?.id);
     }
 
     const next = liveText(view);
@@ -111,6 +131,9 @@ export async function openEventStream(
   };
 
   for (const entry of watch.value.entries) seen.add(String(entry.id));
+  scanned = watch.value.entries.length;
+  firstScannedId = scanned > 0 ? String(watch.value.entries[0]?.id) : undefined;
+  lastScannedId = scanned > 0 ? String(watch.value.entries[scanned - 1]?.id) : undefined;
   send({ type: "snapshot", entries: entriesToMsgs(watch.value.entries) });
   // A socket that connects mid-answer must still learn who is answering: the transcript already holds it,
   // and without this a reconnect would show an empty "is typing" line for the rest of the round.

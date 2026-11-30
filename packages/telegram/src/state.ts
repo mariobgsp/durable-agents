@@ -1,5 +1,5 @@
-import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { atomicWriteJson, createSaveQueue } from "../../core/src/bot-shared.ts";
+import { readJsonFile } from "../../core/src/store-utils.ts";
 import { telegramStatePath } from "../../core/src/paths.ts";
 
 /**
@@ -119,7 +119,7 @@ function normalizePending(value: unknown): Record<string, PendingDelivery> {
 
 export async function loadState(): Promise<TgState> {
   try {
-    const parsed = JSON.parse(await readFile(telegramStatePath, "utf8")) as Partial<TgState>;
+    const parsed = (await readJsonFile(telegramStatePath, {})) as Partial<TgState>;
     const bots: Record<string, BotState> = {};
     for (const [label, state] of Object.entries(parsed.bots ?? {})) {
       if (!state || typeof state !== "object") continue;
@@ -144,11 +144,7 @@ export async function loadState(): Promise<TgState> {
 }
 
 export async function saveState(state: TgState): Promise<void> {
-  await mkdir(dirname(telegramStatePath), { recursive: true, mode: 0o700 });
-  const tmp = telegramStatePath + ".tmp";
-  await writeFile(tmp, JSON.stringify(state, null, 2) + "\n", { mode: 0o600 });
-  await chmod(tmp, 0o600);
-  await rename(tmp, telegramStatePath);
+  await atomicWriteJson(telegramStatePath, state);
 }
 
 /**
@@ -159,25 +155,15 @@ export async function saveState(state: TgState): Promise<void> {
  * A caller that needs its change on disk before continuing awaits the promise, which is the write that
  * carries that change.
  */
-let writing: Promise<void> = Promise.resolve();
-let scheduled = false;
+const queue = createSaveQueue();
 
 function scheduleSave(state: TgState): Promise<void> {
-  if (!scheduled) {
-    scheduled = true;
-    writing = writing
-      .then(async () => {
-        scheduled = false;
-        await saveState(state);
-      })
-      .catch(() => undefined);
-  }
-  return writing;
+  return queue.schedule(() => saveState(state));
 }
 
 /** Wait for every scheduled write to land; used by the shutdown path and by callers that read the file back. */
 export function flushState(): Promise<void> {
-  return writing;
+  return queue.flush();
 }
 
 /**

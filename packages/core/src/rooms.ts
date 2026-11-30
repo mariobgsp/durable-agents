@@ -14,8 +14,8 @@ import { planTargets, mentionsIn } from "./router.ts";
 import { entryToMsg } from "./transcript.ts";
 import {
   agentChangeOf,
-  allSessionRecords,
   conversationOf,
+  findSessionRecord,
   conversationIdFromParam,
   toWireSession,
   updateSessionRecord,
@@ -78,7 +78,7 @@ function roomOf(record: SessionRecord): RoomConfig {
 
 export async function isRoom(id: string): Promise<boolean> {
   const numeric = Number(id);
-  const record = (await allSessionRecords()).find((session) => session.id === numeric);
+  const record = await findSessionRecord(numeric);
   return Boolean(record?.room);
 }
 
@@ -108,7 +108,7 @@ export async function createRoom(title: string, members: readonly string[]): Pro
 
 export async function updateRoom(id: string, patch: Partial<RoomConfig>): Promise<WireSession | null> {
   const numeric = Number(id);
-  const record = (await allSessionRecords()).find((session) => session.id === numeric);
+  const record = await findSessionRecord(numeric);
   if (!record?.room) return null;
   const room = { ...roomOf(record), ...patch };
   const updated = await updateSessionRecord(numeric, {
@@ -125,7 +125,7 @@ export async function updateRoom(id: string, patch: Partial<RoomConfig>): Promis
 /** A member's conversation inside the room; created once and stored on the room record. */
 async function memberConversation(roomId: string, agentId: string): Promise<Conversation> {
   const numeric = Number(roomId);
-  const record = (await allSessionRecords()).find((session) => session.id === numeric);
+  const record = await findSessionRecord(numeric);
   if (!record?.room) throw new Error("group not found");
   const room = roomOf(record);
   const known = room.conversations[agentId];
@@ -242,7 +242,7 @@ async function runRoomFlow(
   startedAt: number,
 ): Promise<PostResult> {
   const numeric = Number(roomId);
-  const record = (await allSessionRecords()).find((session) => session.id === numeric);
+  const record = await findSessionRecord(numeric);
   if (!record?.room) throw new Error("group not found");
   const room = roomOf(record);
 
@@ -404,7 +404,7 @@ export async function abortRoom(id: string): Promise<boolean> {
   markIdle(id);
   await conversation.abort(context);
   const numeric = Number(id);
-  const record = (await allSessionRecords()).find((session) => session.id === numeric);
+  const record = await findSessionRecord(numeric);
   if (record?.room) {
     for (const memberId of Object.values(roomOf(record).conversations)) {
       const memberConversationHandle = await harnessInstance().conversation(

@@ -1,6 +1,4 @@
-import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readTextFile, writeTextFileAtomic } from "./store-utils.ts";
 import { appendLesson, appendMemory, readLessons, readMemory, writeLessons } from "./agents.ts";
 import { readConfig } from "./config.ts";
 import { log } from "./logger.ts";
@@ -43,23 +41,8 @@ export type LearnResult = {
 
 type LearnState = Record<string, { at: string; entries: number }>;
 
-async function readText(path: string): Promise<string> {
-  try {
-    return await readFile(path, "utf8");
-  } catch {
-    return "";
-  }
-}
-
-async function writeText(path: string, text: string): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  await writeFile(tmp, text);
-  await rename(tmp, path);
-}
-
 async function readState(): Promise<LearnState> {
-  const raw = await readText(learningsPath);
+  const raw = await readTextFile(learningsPath);
   if (!raw) return {};
   try {
     const parsed: unknown = JSON.parse(raw);
@@ -70,7 +53,7 @@ async function readState(): Promise<LearnState> {
 }
 
 async function writeState(state: LearnState): Promise<void> {
-  await writeText(learningsPath, JSON.stringify(state, null, 2) + "\n");
+  await writeTextFileAtomic(learningsPath, JSON.stringify(state, null, 2) + "\n");
 }
 
 /** Notes that are already stored, lowercased, for a cheap "is this new" test before appending. */

@@ -51,21 +51,22 @@ export function recallMemories(memoryMd: string, query: string, limit = MAX_RECA
   if (notes.length === 0 || queryKeys.size === 0) return [];
 
   const seen = new Set<string>();
-  const unique: { note: string; index: number }[] = [];
+  // One pass: dedupe key, keyword set and position together, so each note is
+  // lowered and tokenised once instead of once per stage.
+  const unique: { note: string; index: number; keys: Set<string> }[] = [];
   for (let index = notes.length - 1; index >= 0; index -= 1) {
     const note = notes[index] as string;
     const key = note.toLowerCase().replace(/\s+/g, " ");
     if (seen.has(key)) continue;
     seen.add(key);
-    unique.push({ note, index });
+    unique.push({ note, index, keys: keywords(note) });
   }
 
   const scored: { note: string; score: number }[] = [];
-  for (const { note, index } of unique) {
-    const noteKeys = keywords(note);
+  for (const { note, index, keys } of unique) {
     let overlap = 0;
     for (const key of queryKeys) {
-      if (noteKeys.has(key)) overlap += 1;
+      if (keys.has(key)) overlap += 1;
     }
     if (overlap === 0) continue;
     scored.push({ note, score: overlap + index / notes.length });

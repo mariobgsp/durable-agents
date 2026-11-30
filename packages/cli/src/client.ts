@@ -146,6 +146,25 @@ export class DaemonClient {
   }
 }
 
+/**
+ * One daemon round-trip, or `{ called: false }` when the daemon is down.
+ * The client is always closed here, so commands that fall back to the on-disk
+ * path cannot leak it. Tri-state on purpose: a daemon reply of `undefined`
+ * still counts as called and must not run the local fallback on top.
+ */
+export async function daemonCall<T>(
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<{ called: true; result: T } | { called: false }> {
+  const running = await connectOrUndefined();
+  if (!running) return { called: false };
+  try {
+    return { called: true, result: await running.request<T>(method, params) };
+  } finally {
+    running.close();
+  }
+}
+
 export async function withDaemon<T>(work: (client: DaemonClient) => Promise<T>): Promise<T> {
   const client = await DaemonClient.connect();
   try {

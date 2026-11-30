@@ -1,5 +1,5 @@
 
-import { basename } from "node:path";
+import { safeAttachmentName } from "../../core/src/bot-shared.ts";
 import type { AttachmentDraft } from "../../core/src/attachments.ts";
 import { mimeForName } from "../../core/src/artifacts.ts";
 import type { DiscordAttachment } from "./types.ts";
@@ -12,7 +12,7 @@ export const DISCORD_MAX_FILES = 10;
 const CDN_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
 
 function safeName(value: string): string {
-  return basename(value).replace(/[\r\n\u0000]/g, " ").replace(/\s+/g, " ").trim().slice(0, 120) || "file";
+  return safeAttachmentName(value);
 }
 
 function isDiscordCdn(url: URL): boolean {
