@@ -1,10 +1,12 @@
+import { existsSync } from "node:fs";
 import { mkdir, readdir, stat, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { log } from "./logger.ts";
 import { agentsDir } from "./agents.ts";
 import { artifactsBytes } from "./artifacts.ts";
-import { dataDir, dbPath, meshPath, schedulesPath, sessionsPath, usageLedgerPath } from "./paths.ts";
+import { dataDir, dbPath, usageLedgerPath } from "./paths.ts";
+import { storeSizes } from "./store.ts";
 
 /**
  * Storage: how much there is, and how to give some back.
@@ -56,9 +58,12 @@ export async function storageReport(): Promise<StorageReport> {
   const databaseBytes = await sizeOf(dbPath);
   const walBytes = await sizeOf(dbPath + "-wal");
   const sharedMemoryBytes = await sizeOf(dbPath + "-shm");
-  const sessionsBytes = await sizeOf(sessionsPath);
-  const meshBytes = await sizeOf(meshPath);
-  const schedulesBytes = await sizeOf(schedulesPath);
+  // Threads, links and schedules are rows now. A missing database means an empty home, which is a
+  // zero and not a reason to create the file.
+  const sizes = existsSync(dbPath) ? storeSizes() : new Map<string, number>();
+  const sessionsBytes = sizes.get("sessions") ?? 0;
+  const meshBytes = sizes.get("mesh.links") ?? 0;
+  const schedulesBytes = sizes.get("schedules") ?? 0;
   const usageLedgerBytes = await sizeOf(usageLedgerPath);
   const artifactBytes = await artifactsBytes();
   let agentBytes = 0;

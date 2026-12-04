@@ -1,14 +1,15 @@
-import { run } from "../exec.ts";
 import { mkdir, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
-import { type Parsed, has } from "../args.ts";
-import { fail, json, kv, print, paint } from "../output.ts";
+import { fail, json, kvText, paint, print } from "../output.ts";
+import { command } from "../harness.ts";
+import { run } from "../exec.ts";
 import { duraHome, repoRoot } from "../../../core/src/paths.ts";
 
 const UNIT = "dura.service";
 const unitPath = resolve(homedir(), ".config/systemd/user", UNIT);
 const binPath = resolve(import.meta.dirname, "../../bin/dura.ts");
+
 function systemctl(args: string[]): Promise<{ code: number; text: string }> {
   return run("systemctl", ["--user", ...args]);
 }
@@ -27,28 +28,14 @@ export async function bootFacts(): Promise<BootFacts> {
     () => true,
     () => false,
   );
-  const [enabled, linger] = await Promise.all([
-    systemctl(["is-enabled", UNIT]),
-    run("loginctl", ["show-user", process.env.USER ?? "", "--property=Linger"]),
-  ]);
-  return {
-    path: unitPath,
-    installed,
-    enabled: enabled.text.trim() === "enabled",
-    linger: /^Linger=yes$/m.test(linger.text),
-  };
+  const [enabled, linger] = await Promise.all([systemctl(["is-enabled", UNIT]), run("loginctl", ["show-user", process.env.USER ?? "", "--property=Linger"])]);
+  return { path: unitPath, installed, enabled: enabled.text.trim() === "enabled", linger: /^Linger=yes$/m.test(linger.text) };
 }
 
 /** The one sentence that answers "will this come back after a reboot?". */
 function bootVerdict(facts: BootFacts): string {
-  const missing = [
-    facts.installed ? null : "no unit file",
-    facts.enabled ? null : "unit not enabled",
-    facts.linger ? null : "lingering is off",
-  ].filter((entry): entry is string => entry !== null);
-  return missing.length === 0
-    ? paint("green", "starts at boot: yes")
-    : paint("yellow", "starts at boot: no (" + missing.join(" · ") + ")");
+  const missing = [facts.installed ? null : "no unit file", facts.enabled ? null : "unit not enabled", facts.linger ? null : "lingering is off"].filter((entry): entry is string => entry !== null);
+  return missing.length === 0 ? paint("green", "starts at boot: yes") : paint("yellow", "starts at boot: no (" + missing.join(" · ") + ")");
 }
 
 function unitText(): string {
@@ -95,9 +82,8 @@ function unitText(): string {
   ].join("\n");
 }
 
-export async function runService(parsed: Parsed): Promise<void> {
-  const [action = "status"] = parsed.positional;
-  if (action === "install") {
+export const runService = command("status", "usage: dura service <install|uninstall|status>", {
+  install: async () => {
     await mkdir(dirname(unitPath), { recursive: true });
     await writeFile(unitPath, unitText(), { mode: 0o644 });
     await systemctl(["daemon-reload"]);
@@ -107,37 +93,32 @@ export async function runService(parsed: Parsed): Promise<void> {
     // of throwing, so `dura init` still finishes and the operator learns what is missing.
     const linger = await run("loginctl", ["enable-linger", process.env.USER ?? ""]);
     const facts = await bootFacts();
-    print(paint("green", "installed") + " " + unitPath);
-    print(bootVerdict(facts));
+    const lines = [paint("green", "installed") + " " + unitPath, bootVerdict(facts)];
     if (!facts.linger) {
-      print(paint("yellow", "finish boot survival with: sudo loginctl enable-linger " + (process.env.USER ?? "")));
-      if (linger.code !== 0 && linger.text) print(paint("dim", linger.text));
+      lines.push(paint("yellow", "finish boot survival with: sudo loginctl enable-linger " + (process.env.USER ?? "")));
+      if (linger.code !== 0 && linger.text) lines.push(paint("dim", linger.text));
     }
-    print("started and enabled · logs: journalctl --user -u " + UNIT + " -f");
-    return;
-  }
-  if (action === "uninstall") {
+    lines.push("started and enabled · logs: journalctl --user -u " + UNIT + " -f");
+    print(lines.join("\n"));
+  },
+  uninstall: async () => {
     await systemctl(["disable", "--now", UNIT]);
     await rm(unitPath, { force: true });
     await systemctl(["daemon-reload"]);
     print("removed " + unitPath);
-    return;
-  }
-  if (action === "status") {
+  },
+  status: async ({ parsed, json: asJson }) => {
     const facts = await bootFacts();
-    if (has(parsed, "json")) {
-      json({ ...facts, startsAtBoot: facts.installed && facts.enabled && facts.linger });
-      return;
-    }
-    kv([
-      ["unit", unitPath + (facts.installed ? "" : paint("yellow", " · missing"))],
-      ["enabled", facts.enabled ? paint("green", "yes") : paint("yellow", "no")],
-      ["linger", facts.linger ? paint("green", "yes") : paint("yellow", "no")],
-      ["boot", bootVerdict(facts)],
-    ]);
+    if (asJson) return json({ ...facts, startsAtBoot: facts.installed && facts.enabled && facts.linger });
     const status = await systemctl(["status", UNIT, "--no-pager"]);
-    if (status.text) print(paint("dim", status.text));
-    return;
-  }
-  fail("usage: dura service <install|uninstall|status>", 2);
-}
+    print([
+      kvText([
+        ["unit", unitPath + (facts.installed ? "" : paint("yellow", " · missing"))],
+        ["enabled", facts.enabled ? paint("green", "yes") : paint("yellow", "no")],
+        ["linger", facts.linger ? paint("green", "yes") : paint("yellow", "no")],
+        ["boot", bootVerdict(facts)],
+      ]),
+      ...(status.text ? [paint("dim", status.text)] : []),
+    ].join("\n"));
+  },
+});

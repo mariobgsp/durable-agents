@@ -1,9 +1,5 @@
 import assert from "node:assert/strict";
-import { startHarness } from "../harness.mjs";
-
-function sleep(ms) {
-  return new Promise((done) => setTimeout(done, ms));
-}
+import { sleep, startHarness } from "../harness.mjs";
 
 export default {
   name: "discord-verify",

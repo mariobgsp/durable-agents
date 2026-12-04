@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { createListeners, createSerializer, readJsonFile, writeJsonFileAtomic } from "./store-utils.ts";
+import { readFileSync } from "node:fs";
+import { openStore } from "./store.ts";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { SubmissionId } from "@earendil-works/pi-durable";
 import { isActive } from "./activity.ts";
@@ -59,22 +60,23 @@ export class ScheduleError extends Error {
   }
 }
 
-const serialize = createSerializer();
+const schedules = openStore<ScheduleRecord>({
+  name: "schedules",
+  id: (record) => record.id,
+  import: readLegacySchedules,
+});
+
+function readLegacySchedules(): readonly ScheduleRecord[] {
+  try {
+    const parsed = JSON.parse(readFileSync(schedulesPath, "utf8")) as Partial<{ schedules: unknown[] }>;
+    return Array.isArray(parsed.schedules) ? (parsed.schedules as ScheduleRecord[]).filter(isRecord) : [];
+  } catch {
+    return [];
+  }
+}
 
 function timezone(): string {
   return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
-}
-
-async function readState(): Promise<ScheduleState> {
-  const parsed = await readJsonFile<Partial<ScheduleState>>(schedulesPath, {});
-  return {
-    version: 1,
-    schedules: Array.isArray(parsed.schedules) ? (parsed.schedules as ScheduleRecord[]).filter(isRecord) : [],
-  };
-}
-
-async function writeState(state: ScheduleState): Promise<void> {
-  await writeJsonFileAtomic(schedulesPath, state);
 }
 
 function isRecord(value: unknown): value is ScheduleRecord {
@@ -90,8 +92,8 @@ function isRecord(value: unknown): value is ScheduleRecord {
   );
 }
 
-const { subscribe: subscribeSchedules, emit } = createListeners();
-export { subscribeSchedules };
+/** The store notifies on every write, so a fleet broadcast follows a change and only a change. */
+export const subscribeSchedules = schedules.subscribe;
 
 function toWire(record: ScheduleRecord): WireSchedule {
   const { threadId, ...rest } = record;
@@ -99,15 +101,15 @@ function toWire(record: ScheduleRecord): WireSchedule {
 }
 
 export async function listSchedules(agentId?: string): Promise<WireSchedule[]> {
-  const state = await readState();
-  return state.schedules
+  return schedules
+    .all()
     .filter((record) => !agentId || record.agentId === agentId)
     .toSorted((a, b) => (a.nextRunAt ?? Number.MAX_SAFE_INTEGER) - (b.nextRunAt ?? Number.MAX_SAFE_INTEGER))
     .map(toWire);
 }
 
 export async function findSchedule(id: string): Promise<ScheduleRecord | undefined> {
-  return (await readState()).schedules.find((record) => record.id === id);
+  return schedules.get(id);
 }
 
 function cleanName(value: unknown): string {
@@ -164,113 +166,64 @@ export async function createSchedule(input: ScheduleInput): Promise<WireSchedule
     runCount: 0,
     missedRuns: 0,
   };
-  await serialize(async () => {
-    const state = await readState();
-    state.schedules.push(record);
-    await writeState(state);
-  });
-  emit();
+  schedules.put(record);
   return toWire(record);
 }
 
 export type SchedulePatch = Partial<Pick<ScheduleRecord, "name" | "prompt" | "cron" | "enabled">>;
 
 export async function updateSchedule(id: string, patch: SchedulePatch): Promise<WireSchedule> {
-  let updated: ScheduleRecord | undefined;
-  await serialize(async () => {
-    const state = await readState();
-    const index = state.schedules.findIndex((record) => record.id === id);
-    if (index === -1) throw new ScheduleError(404, "schedule_not_found", "Schedule not found.");
-    const current = state.schedules[index]!;
-    const name = patch.name === undefined ? current.name : cleanName(patch.name);
-    const prompt = patch.prompt === undefined ? current.prompt : cleanPrompt(patch.prompt);
-    const cron = patch.cron === undefined ? current.cron : patch.cron.trim();
-    const enabled = patch.enabled === undefined ? current.enabled : patch.enabled;
-    if (cron.length === 0) throw new ScheduleError(400, "invalid_cron", "A schedule needs a cron expression.");
-    const nextRunAt = enabled ? nextAfter(cron, Date.now()) : undefined;
-    const next: ScheduleRecord = {
-      ...current,
-      name,
-      prompt,
-      cron,
-      enabled,
-      updatedAt: Date.now(),
-      ...(nextRunAt === undefined ? { nextRunAt: undefined } : { nextRunAt }),
-    };
-    if (nextRunAt === undefined) delete next.nextRunAt;
-    state.schedules[index] = next;
-    await writeState(state);
-    updated = next;
-  });
-  if (updated?.threadId) {
-    const record = updated;
+  const current = schedules.get(id);
+  if (!current) throw new ScheduleError(404, "schedule_not_found", "Schedule not found.");
+  const name = patch.name === undefined ? current.name : cleanName(patch.name);
+  const prompt = patch.prompt === undefined ? current.prompt : cleanPrompt(patch.prompt);
+  const cron = patch.cron === undefined ? current.cron : patch.cron.trim();
+  const enabled = patch.enabled === undefined ? current.enabled : patch.enabled;
+  if (cron.length === 0) throw new ScheduleError(400, "invalid_cron", "A schedule needs a cron expression.");
+  const nextRunAt = enabled ? nextAfter(cron, Date.now()) : undefined;
+  const { nextRunAt: _previous, ...rest } = current;
+  const updated: ScheduleRecord = {
+    ...rest,
+    name,
+    prompt,
+    cron,
+    enabled,
+    updatedAt: Date.now(),
+    ...(nextRunAt === undefined ? {} : { nextRunAt }),
+  };
+  schedules.put(updated);
+  if (updated.threadId) {
     // Keep the visible thread title in step with the schedule name. A missing thread is recreated next run.
-    await renameSession(String(record.threadId), "Cron · " + record.name).catch(() => undefined);
+    await renameSession(String(updated.threadId), "Cron · " + updated.name).catch(() => undefined);
   }
-  emit();
-  if (!updated) throw new ScheduleError(404, "schedule_not_found", "Schedule not found.");
   return toWire(updated);
 }
 
 export async function deleteSchedule(id: string): Promise<boolean> {
-  let removed = false;
-  await serialize(async () => {
-    const state = await readState();
-    const next = state.schedules.filter((record) => record.id !== id);
-    if (next.length === state.schedules.length) return;
-    state.schedules = next;
-    removed = true;
-    await writeState(state);
-  });
-  if (removed) emit();
-  return removed;
+  return schedules.remove(id);
 }
 
 /** Delete every schedule owned by an agent. Called when the agent itself is deleted. */
 export async function deleteSchedulesForAgent(agentId: string): Promise<number> {
-  let removed = 0;
-  await serialize(async () => {
-    const state = await readState();
-    const next = state.schedules.filter((record) => record.agentId !== agentId);
-    removed = state.schedules.length - next.length;
-    if (removed === 0) return;
-    state.schedules = next;
-    await writeState(state);
-  });
-  if (removed > 0) emit();
-  return removed;
+  return schedules.removeWhere((record) => record.agentId === agentId);
 }
 
 /** Called when a schedule thread is purged: the next run creates a fresh one. */
 export async function forgetScheduleThread(threadId: string): Promise<void> {
-  let changed = false;
-  await serialize(async () => {
-    const state = await readState();
-    for (const record of state.schedules) {
-      if (String(record.threadId) !== threadId) continue;
-      delete record.threadId;
-      changed = true;
-    }
-    if (changed) await writeState(state);
-  });
-  if (changed) emit();
+  const cleared = schedules
+    .all()
+    .filter((record) => String(record.threadId) === threadId)
+    .map(({ threadId: _thread, ...rest }) => rest as ScheduleRecord);
+  schedules.putMany(cleared);
 }
 
 const running = new Set<string>();
 let ticking = false;
 
 async function patchRecord(id: string, patch: Partial<ScheduleRecord>): Promise<ScheduleRecord | undefined> {
-  let updated: ScheduleRecord | undefined;
-  await serialize(async () => {
-    const state = await readState();
-    const index = state.schedules.findIndex((record) => record.id === id);
-    if (index === -1) return;
-    state.schedules[index] = { ...state.schedules[index]!, ...patch, updatedAt: Date.now() };
-    await writeState(state);
-    updated = state.schedules[index]!;
-  });
-  if (updated) emit();
-  return updated;
+  return schedules.update(id, (current) =>
+    current === undefined ? undefined : { ...current, ...patch, updatedAt: Date.now() },
+  );
 }
 
 async function note(threadId: number, text: string): Promise<void> {
@@ -455,8 +408,7 @@ export async function tickSchedules(now = Date.now()): Promise<string[]> {
   ticking = true;
   const attempted: string[] = [];
   try {
-    const state = await readState();
-    for (const record of state.schedules) {
+    for (const record of schedules.all()) {
       if (!record.enabled || record.nextRunAt === undefined || record.nextRunAt > now) continue;
       attempted.push(record.id);
       await executeSchedule(record, record.nextRunAt);
@@ -476,11 +428,10 @@ export async function runScheduleNow(id: string): Promise<{ accepted: boolean; t
 
 /** Recompute the next run on boot; missed windows are counted, never replayed in a burst. */
 export async function reconcileSchedules(): Promise<void> {
-  await serialize(async () => {
-    const state = await readState();
-    let changed = false;
+  {
+    const changed: ScheduleRecord[] = [];
     const now = Date.now();
-    for (const record of state.schedules) {
+    for (const record of schedules.all()) {
       if (record.lastStatus === "running") {
         const submissionId = record.lastSubmissionId ? Number(record.lastSubmissionId) : Number.NaN;
         const submission = Number.isSafeInteger(submissionId)
@@ -490,38 +441,43 @@ export async function reconcileSchedules(): Promise<void> {
           void watchRun(record.id, record.threadId ?? 0, record.lastSubmissionId!, record.lastRunAt ?? now);
           continue;
         }
-        record.lastStatus = "interrupted";
-        record.lastError = "the server restarted while this run was working";
-        changed = true;
+        changed.push({
+          ...record,
+          lastStatus: "interrupted",
+          lastError: "the server restarted while this run was working",
+        });
+        continue;
       }
       if (!record.enabled) {
         if (record.nextRunAt !== undefined) {
-          delete record.nextRunAt;
-          changed = true;
+          const { nextRunAt: _next, ...rest } = record;
+          changed.push(rest as ScheduleRecord);
         }
         continue;
       }
       try {
         const next = nextRuns(record.cron, now, 1)[0];
         if (next === undefined) continue;
-        if (record.nextRunAt !== undefined && record.nextRunAt < now) {
-          record.missedRuns = (record.missedRuns ?? 0) + 1;
-          changed = true;
-        }
-        if (record.nextRunAt !== next) {
-          record.nextRunAt = next;
-          changed = true;
+        const missed = record.nextRunAt !== undefined && record.nextRunAt < now ? (record.missedRuns ?? 0) + 1 : undefined;
+        if (record.nextRunAt !== next || missed !== undefined) {
+          changed.push({
+            ...record,
+            ...(missed === undefined ? {} : { missedRuns: missed }),
+            nextRunAt: next,
+          });
         }
       } catch (error) {
-        record.enabled = false;
-        record.lastError = "cron no longer parses: " + messageOf(error);
-        delete record.nextRunAt;
-        changed = true;
+        const { nextRunAt: _next, ...rest } = record;
+        changed.push({
+          ...rest,
+          enabled: false,
+          lastError: "cron no longer parses: " + messageOf(error),
+        } as ScheduleRecord);
       }
     }
-    if (changed) await writeState(state);
-  });
-  emit();
+    // One write for the whole reconcile: the rows that changed, nothing else.
+    schedules.putMany(changed);
+  }
 }
 
 let timer: NodeJS.Timeout | undefined;

@@ -86,7 +86,6 @@ export const discordDir = resolve(duraHome, "discord");
 export const discordUsersPath = resolve(discordDir, "users.json");
 export const discordStatePath = resolve(discordDir, "state.json");
 export const discordWarningsPath = resolve(discordDir, "warnings.json");
-export const discordTmpDir = resolve(discordDir, "tmp");
 
 /** The repository root: where node_modules and the sources live. */
 export const repoRoot = resolve(import.meta.dirname, "../../..");

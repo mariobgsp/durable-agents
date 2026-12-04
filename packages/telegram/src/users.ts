@@ -1,26 +1,14 @@
 import { telegramUsersPath } from "../../core/src/paths.ts";
-import {
-  allowAddUser,
-  allowApprovePending,
-  allowDenyPending,
-  allowIsAllowed,
-  allowNotePending,
-  allowRemoveUser,
-  allowRoleOf,
-  allowSetOwner,
-  loadAllowlist,
-  saveAllowlist,
-  type AllowlistPending,
-  type AllowlistRole,
-  type AllowlistUser,
-} from "../../core/src/bot-shared.ts";
+import type { AllowlistPending, AllowlistRole, AllowlistUser } from "../../core/src/bot-shared.ts";
+import { createAllowlist } from "./allowlist.ts";
 
 /**
  * The allowlist. One owner, any number of members, and a bounded pending list for people who wrote
  * to a bot before the owner approved them. The owner is global across bots; a member is recognised
  * by Telegram id, because usernames change.
  *
- * The logic lives in core's bot-shared allowlist; this module keeps the Telegram names.
+ * The rules live in core's bot-shared allowlist and the file binding in the shared allowlist factory;
+ * this module keeps the Telegram names.
  */
 export type UserRole = AllowlistRole;
 
@@ -34,42 +22,24 @@ export type Users = {
   pending: PendingUser[];
 };
 
-export async function loadUsers(): Promise<Users> {
-  return loadAllowlist(telegramUsersPath);
-}
+const allowlist = createAllowlist(telegramUsersPath);
 
-export async function saveUsers(users: Users): Promise<void> {
-  await saveAllowlist(telegramUsersPath, users);
-}
+export const loadUsers = allowlist.load;
 
-export function roleOf(users: Users, id: string): UserRole | undefined {
-  return allowRoleOf(users, id);
-}
+export const saveUsers = allowlist.save;
 
-export function isAllowed(users: Users, id: string): boolean {
-  return allowIsAllowed(users, id);
-}
+export const roleOf = allowlist.roleOf;
 
-export async function setOwner(users: Users, id: string, username?: string): Promise<Users> {
-  return allowSetOwner(users, telegramUsersPath, id, username);
-}
+export const isAllowed = allowlist.isAllowed;
 
-export async function addUser(users: Users, id: string, username?: string, addedBy?: string): Promise<Users> {
-  return allowAddUser(users, telegramUsersPath, id, username, addedBy);
-}
+export const setOwner = allowlist.setOwner;
 
-export async function removeUser(users: Users, id: string): Promise<Users> {
-  return allowRemoveUser(users, telegramUsersPath, id);
-}
+export const addUser = allowlist.addUser;
 
-export async function notePending(users: Users, id: string, username?: string, lastText?: string): Promise<Users> {
-  return allowNotePending(users, telegramUsersPath, id, username, lastText);
-}
+export const removeUser = allowlist.removeUser;
 
-export async function approvePending(users: Users, id: string, addedBy?: string): Promise<Users> {
-  return allowApprovePending(users, telegramUsersPath, id, addedBy);
-}
+export const notePending = allowlist.notePending;
 
-export async function denyPending(users: Users, id: string): Promise<Users> {
-  return allowDenyPending(users, telegramUsersPath, id);
-}
+export const approvePending = allowlist.approvePending;
+
+export const denyPending = allowlist.denyPending;

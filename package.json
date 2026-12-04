@@ -15,7 +15,9 @@
     "lint:lang": "node scripts/check-language.mjs",
     "e2e": "node scripts/e2e/run.mjs",
     "e2e:real": "node scripts/e2e/run.mjs --real",
-    "bench": "node scripts/bench/five-agents.mjs"
+    "bench": "node scripts/bench/five-agents.mjs",
+    "bench:store": "node scripts/bench/store.mjs",
+    "bench:loc": "node scripts/bench/loc.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",

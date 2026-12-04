@@ -12,15 +12,6 @@ import { dirname } from "node:path";
  */
 
 /** Serialise async work so two parallel writes cannot overwrite each other. */
-export function createSerializer(): <T>(work: () => Promise<T>) => Promise<T> {
-  let queue: Promise<unknown> = Promise.resolve();
-  return <T>(work: () => Promise<T>): Promise<T> => {
-    const next = queue.then(work, work);
-    queue = next.catch(() => undefined);
-    return next;
-  };
-}
-
 /** One serialiser per key (used for per-agent memory writes, so the fleet stays parallel). */
 export function createKeyedSerializer(): <T>(key: string, task: () => Promise<T>) => Promise<T> {
   const pending = new Map<string, Promise<void>>();
@@ -69,14 +60,6 @@ export async function readJsonFile<T>(path: string, fallback: T): Promise<T> {
   } catch {
     return fallback;
   }
-}
-
-/** Write JSON atomically: one temp name per write, so concurrent writers cannot share it. */
-export async function writeJsonFileAtomic(path: string, value: unknown): Promise<void> {
-  await mkdir(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
-  await writeFile(tmp, JSON.stringify(value, null, 2));
-  await rename(tmp, path);
 }
 
 /** Read a text file, returning the fallback when it is missing. */

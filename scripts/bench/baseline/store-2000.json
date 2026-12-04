@@ -1,0 +1,70 @@
+{
+  "threads": 2000,
+  "agents": 20,
+  "bootMs": 1065,
+  "floorMs": 0.2894410000001244,
+  "rows": [
+    {
+      "method": "ipc.floor",
+      "samples": 30,
+      "wallP50": 0.2894410000001244,
+      "wallP95": 0.5809660000002168,
+      "cpuMean": 0,
+      "budget": null
+    },
+    {
+      "method": "fleet.snapshot",
+      "samples": 30,
+      "wallP50": 8.620998999999983,
+      "wallP95": 10.779118000000153,
+      "cpuMean": 10.666666666666666,
+      "budget": null
+    },
+    {
+      "method": "agents.list",
+      "samples": 30,
+      "wallP50": 0.6253099999998994,
+      "wallP95": 0.8301900000001297,
+      "cpuMean": 1,
+      "budget": 0.3494410000001244
+    },
+    {
+      "method": "sessions.show",
+      "samples": 30,
+      "wallP50": 4.486859999999979,
+      "wallP95": 6.4421820000000025,
+      "cpuMean": 4,
+      "budget": 0.3394410000001244
+    },
+    {
+      "method": "sessions.transcript",
+      "samples": 30,
+      "wallP50": 0.1295759999998154,
+      "wallP95": 0.7699560000000929,
+      "cpuMean": 0,
+      "budget": 0.3394410000001244
+    },
+    {
+      "method": "sessions.create",
+      "samples": 20,
+      "wallP50": 8.312983000000031,
+      "wallP95": 12.388670999999931,
+      "cpuMean": 11.5,
+      "budget": null
+    },
+    {
+      "method": "turn",
+      "samples": 40,
+      "wallP50": 92.943666025,
+      "wallP95": 92.943666025,
+      "cpuMean": 32,
+      "budget": 12.289441000000124
+    }
+  ],
+  "bytes": {
+    "count": 2020,
+    "bytes": 345815,
+    "ms": 11.514245999999957
+  },
+  "passed": false
+}

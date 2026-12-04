@@ -1,11 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
-import { startHarness, ROOT } from "../harness.mjs";
-
-function sleep(ms) {
-  return new Promise((done) => setTimeout(done, ms));
-}
+import { ROOT, sleep, startHarness } from "../harness.mjs";
 
 export default {
   name: "chat-exclusive",

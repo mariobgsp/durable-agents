@@ -51,30 +51,42 @@ export type AgentActivity = {
   since: number | null;
   active: OwnedThread[];
   current: OwnedThread | null;
-  threads: OwnedThread[];
+  /** How many threads this agent owns, which the fleet shows without materialising them. */
+  count: number;
 };
 
-/** Resolve one agent's visible threads and whether any of them is generating. */
+/** Threads grouped by owning agent: a roster of N agents then costs one pass, not N. */
+export function threadsByAgent(threads: readonly OwnedThread[]): Map<string, OwnedThread[]> {
+  const grouped = new Map<string, OwnedThread[]>();
+  for (const thread of threads) {
+    const list = grouped.get(thread.agentId);
+    if (list) list.push(thread);
+    else grouped.set(thread.agentId, [thread]);
+  }
+  return grouped;
+}
+
+/** Resolve one agent's activity from the threads already grouped for it. */
 export function activityOf(
   agent: AgentRecord,
-  threads: readonly OwnedThread[],
+  mine: readonly OwnedThread[],
   activeIds: readonly string[],
   startedAt: (id: string) => number | undefined,
 ): AgentActivity {
-  const mine = threads.filter((thread) => thread.agentId === agent.id);
   const activeSet = new Set(activeIds);
   const active = mine.filter((thread) => activeSet.has(thread.conversationId));
   let since: number | null = null;
+  let current: OwnedThread | null = null;
   for (const thread of active) {
     const at = startedAt(thread.conversationId);
     if (typeof at === "number" && (since === null || at < since)) since = at;
+    if (current === null || thread.updatedAt > current.updatedAt) current = thread;
   }
-  const sorted = active.toSorted((a, b) => b.updatedAt - a.updatedAt);
   return {
     status: agent.enabled === false ? "disabled" : active.length > 0 ? "working" : "idle",
     since,
     active,
-    current: sorted[0] ?? null,
-    threads: mine.toSorted((a, b) => b.updatedAt - a.updatedAt),
+    current,
+    count: mine.length,
   };
 }

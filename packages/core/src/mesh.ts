@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFileSync } from "node:fs";
 import type { Context } from "@earendil-works/chord";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Submission, SubmissionId } from "@earendil-works/pi-durable";
@@ -9,7 +8,8 @@ import { userEntryDataOf, type MeshMeta, type UserVia } from "./attachments.ts";
 import { activeIds, startedAt as activityStartedAt } from "./activity.ts";
 import { harnessInstance } from "./harness.ts";
 import { meshPath } from "./paths.ts";
-import { activityOf, ownedThreads, type OwnedThread } from "./roster.ts";
+import { openStore } from "./store.ts";
+import { activityOf, ownedThreads, threadsByAgent, type OwnedThread } from "./roster.ts";
 import {
   agentForConversation,
   allSessionRecords,
@@ -58,32 +58,20 @@ export type MeshLink = {
   updatedAt: number;
 };
 
-type MeshState = { version: 1; links: MeshLink[] };
+/** Links are rows keyed by their own id; the file they used to live in is read once, here. */
+const links = openStore<MeshLink>({
+  name: "mesh.links",
+  id: (link) => link.id,
+  import: readLegacyMesh,
+});
 
-let queue: Promise<unknown> = Promise.resolve();
-function serialize<T>(work: () => Promise<T>): Promise<T> {
-  const next = queue.then(work, work);
-  queue = next.catch(() => undefined);
-  return next;
-}
-
-async function readState(): Promise<MeshState> {
+function readLegacyMesh(): readonly MeshLink[] {
   try {
-    const parsed = JSON.parse(await readFile(meshPath, "utf8")) as Partial<MeshState>;
-    return {
-      version: 1,
-      links: Array.isArray(parsed.links) ? (parsed.links as MeshLink[]).filter(isLink) : [],
-    };
+    const parsed = JSON.parse(readFileSync(meshPath, "utf8")) as Partial<{ links: unknown[] }>;
+    return Array.isArray(parsed.links) ? (parsed.links as MeshLink[]).filter(isLink) : [];
   } catch {
-    return { version: 1, links: [] };
+    return [];
   }
-}
-
-async function writeState(state: MeshState): Promise<void> {
-  await mkdir(dirname(meshPath), { recursive: true });
-  const tmp = meshPath + ".tmp";
-  await writeFile(tmp, JSON.stringify(state, null, 2));
-  await rename(tmp, meshPath);
 }
 
 function isLink(value: unknown): value is MeshLink {
@@ -101,74 +89,38 @@ function isLink(value: unknown): value is MeshLink {
   );
 }
 
-const listeners = new Set<() => void>();
 export function subscribeMesh(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-function emit(): void {
-  for (const listener of listeners) {
-    try {
-      listener();
-    } catch {
-      /* A broken listener must not stop a delivery. */
-    }
-  }
+  return links.subscribe(listener);
 }
 
 export async function listLinks(): Promise<MeshLink[]> {
-  const state = await readState();
-  return state.links.toSorted((a, b) => b.createdAt - a.createdAt);
+  return links.all().toSorted((a, b) => b.createdAt - a.createdAt);
 }
 
-async function appendLinks(links: readonly MeshLink[]): Promise<void> {
-  if (links.length === 0) return;
-  await serialize(async () => {
-    const state = await readState();
-    const known = new Set(state.links.map((link) => link.requestId));
-    const fresh = links.filter((link) => !known.has(link.requestId));
-    if (fresh.length === 0) return;
-    state.links = [...fresh, ...state.links].slice(0, LINK_LIMIT);
-    await writeState(state);
-  });
-  emit();
+async function appendLinks(fresh: readonly MeshLink[]): Promise<void> {
+  if (fresh.length === 0) return;
+  const known = new Set(links.all().map((link) => link.requestId));
+  const added = fresh.filter((link) => !known.has(link.requestId));
+  if (added.length === 0) return;
+  // Newest first, then trim: the map keeps insertion order, so the oldest rows are the tail.
+  links.putMany(added);
+  const ordered = [...added, ...links.all().filter((link) => !added.includes(link))];
+  const stale = ordered.slice(LINK_LIMIT).map((link) => link.id);
+  if (stale.length > 0) links.removeMany(stale);
 }
 
 async function updateLink(id: string, patch: Partial<MeshLink>): Promise<void> {
-  let changed = false;
-  await serialize(async () => {
-    const state = await readState();
-    const index = state.links.findIndex((link) => link.id === id);
-    if (index === -1) return;
-    state.links[index] = { ...state.links[index]!, ...patch, updatedAt: Date.now() };
-    await writeState(state);
-    changed = true;
-  });
-  if (changed) emit();
+  links.update(id, (current) => (current === undefined ? undefined : { ...current, ...patch, updatedAt: Date.now() }));
 }
 
 /** Remove links that point at a purged thread. Called by the purge route. */
 export async function forgetMeshThread(threadId: string): Promise<void> {
-  await serialize(async () => {
-    const state = await readState();
-    const next = state.links.filter((link) => link.threadId !== threadId && link.fromThreadId !== threadId);
-    if (next.length === state.links.length) return;
-    state.links = next;
-    await writeState(state);
-  });
-  emit();
+  links.removeWhere((link) => link.threadId === threadId || link.fromThreadId === threadId);
 }
 
 /** Remove links involving a deleted agent. Historical transcripts are untouched. */
 export async function forgetMeshAgent(agentId: string): Promise<void> {
-  await serialize(async () => {
-    const state = await readState();
-    const next = state.links.filter((link) => link.from !== agentId && link.to !== agentId);
-    if (next.length === state.links.length) return;
-    state.links = next;
-    await writeState(state);
-  });
-  emit();
+  links.removeWhere((link) => link.from === agentId || link.to === agentId);
 }
 
 type Inbound = { from: string; chain: string[]; hop: number } | undefined;
@@ -548,10 +500,10 @@ export const meshService = {
   async list(): Promise<MeshRosterEntry[]> {
     const agents = await listAgents();
     const records = await allSessionRecords();
-    const threads = ownedThreads(records);
+    const grouped = threadsByAgent(ownedThreads(records));
     const active = activeIds();
     return agents.map((agent) => {
-      const activity = activityOf(agent, threads, active, activityStartedAt);
+      const activity = activityOf(agent, grouped.get(agent.id) ?? [], active, activityStartedAt);
       return {
         id: agent.id,
         name: agent.name,

@@ -1,0 +1,56 @@
+{
+  "threads": 10,
+  "agents": 20,
+  "bootMs": 310,
+  "rows": [
+    {
+      "method": "fleet.snapshot",
+      "samples": 60,
+      "wallP50": 0.4847209999999791,
+      "wallP95": 1.1343600000000151,
+      "cpuMean": 1.1666666666666667,
+      "budget": 0.1
+    },
+    {
+      "method": "agents.list",
+      "samples": 60,
+      "wallP50": 0.30211099999996804,
+      "wallP95": 0.3633879999999863,
+      "cpuMean": 0.5,
+      "budget": 0.05
+    },
+    {
+      "method": "sessions.list",
+      "samples": 60,
+      "wallP50": 0.10011200000002418,
+      "wallP95": 0.1270539999999869,
+      "cpuMean": 0,
+      "budget": 0.046
+    },
+    {
+      "method": "sessions.transcript",
+      "samples": 60,
+      "wallP50": 0.044816000000025724,
+      "wallP95": 0.07850100000001703,
+      "cpuMean": 0,
+      "budget": 0.05
+    },
+    {
+      "method": "sessions.create",
+      "samples": 20,
+      "wallP50": 0.7936849999999822,
+      "wallP95": 2.397837999999979,
+      "cpuMean": 1.5,
+      "budget": 0.35
+    },
+    {
+      "method": "turn",
+      "samples": 40,
+      "wallP50": 88.0738837,
+      "wallP95": 88.0738837,
+      "cpuMean": 11.75,
+      "budget": 12
+    }
+  ],
+  "passed": false
+}

@@ -1,24 +1,23 @@
 import assert from "node:assert/strict";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { startHarness } from "../harness.mjs";
 
-async function age(home, id, days) {
-  const path = resolve(home, "sessions.json");
-  const data = JSON.parse(await readFile(path, "utf8"));
-  const record = data.sessions.find((entry) => String(entry.id) === String(id));
-  assert.ok(record, "session exists on disk");
-  record.updatedAt = Date.now() - days * 86_400_000;
-  await writeFile(path, JSON.stringify(data, null, 2) + "\n");
+/** Ageing a thread is followed by a restart, which is what makes the aged row the daemon's truth. */
+async function age(h, id, days) {
+  await h.ageSession(id, { updatedAt: Date.now() - days * 86_400_000 });
+  await h.restart();
+  await h.settle();
 }
 
 export default {
   name: "thread-prune",
   async run() {
-    const h = await startHarness({ agents: [{ id: "helper", name: "Helper" }] });
+    // Retention at boot would prune the aged thread before the prune command under test runs.
+    const h = await startHarness({ agents: [{ id: "helper", name: "Helper" }], storage: { pruneAfterDays: 3650, purgeAfterDays: 3650 } });
     try {
       const first = await h.client.request("sessions.create", { title: "Old abandoned thread", agent: "helper" });
-      await age(h.home, first.id, 45);
+      await age(h, first.id, 45);
       const dry = await h.client.request("sessions.prune", { olderThanDays: 30, dryRun: true });
       assert.equal(dry.candidates.length, 1, "the stale thread is a candidate");
       assert.equal(dry.deleted, 0);
@@ -32,7 +31,7 @@ export default {
       assert.ok(memory.includes("Pruned 1 thread(s)"), "a batch summary was written to memory");
 
       const second = await h.client.request("sessions.create", { title: "Old purged thread", agent: "helper" });
-      await age(h.home, second.id, 60);
+      await age(h, second.id, 60);
       const purged = await h.client.request("sessions.prune", { olderThanDays: 30, purge: true });
       assert.equal(purged.purged, 1, "one thread purged");
       const after = await h.client.request("sessions.list", { includeDeleted: true });

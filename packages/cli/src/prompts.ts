@@ -1,10 +1,7 @@
 import { createInterface } from "node:readline/promises";
 import { stdin, stdout } from "node:process";
 
-/**
- * Interactive prompts. Nothing here is used when the caller passes flags; a non-TTY with a missing
- * required value fails with exit 2 instead of hanging.
- */
+/** Interactive prompts. Nothing here is used when the caller passes flags; a non-TTY with a missing required value fails instead of hanging. */
 
 export function interactive(): boolean {
   return Boolean(stdin.isTTY && stdout.isTTY);
@@ -26,8 +23,7 @@ export async function ask(question: string, fallback = ""): Promise<string> {
 
 export async function confirm(question: string, fallback = true): Promise<boolean> {
   if (!interactive()) return fallback;
-  const hint = fallback ? "[Y/n]" : "[y/N]";
-  const answer = (await ask(question + " " + hint, "")).toLowerCase();
+  const answer = (await ask(question + " " + (fallback ? "[Y/n]" : "[y/N]"), "")).toLowerCase();
   if (!answer) return fallback;
   return answer === "y" || answer === "yes";
 }
@@ -49,8 +45,7 @@ export async function secret(question: string): Promise<string> {
   try {
     await new Promise<void>((done, fail) => {
       const onData = (chunk: Buffer): void => {
-        const text = chunk.toString("utf8");
-        for (const char of text) {
+        for (const char of chunk.toString("utf8")) {
           if (char === "\u0003") {
             stdin.off("data", onData);
             fail(new Error("cancelled"));
@@ -78,11 +73,17 @@ export async function secret(question: string): Promise<string> {
   return value.trim();
 }
 
-export async function choose(
-  question: string,
-  options: readonly { label: string; value: string }[],
-  fallbackIndex = 0,
-): Promise<string> {
+/** Read everything on stdin (a piped secret or document) and trim it. */
+export function stdinAll(): Promise<string> {
+  return new Promise((done) => {
+    let body = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => (body += String(chunk)));
+    process.stdin.on("end", () => done(body.trim()));
+  });
+}
+
+export async function choose(question: string, options: readonly { label: string; value: string }[], fallbackIndex = 0): Promise<string> {
   if (options.length === 0) throw new Error("nothing to choose from");
   if (!interactive()) {
     const fallback = options[fallbackIndex];

@@ -25,11 +25,7 @@ export async function connectOrUndefined(timeoutMs = 700): Promise<DaemonClient 
   }
 }
 
-type Pending = {
-  resolve: (value: unknown) => void;
-  reject: (error: unknown) => void;
-  timer: NodeJS.Timeout;
-};
+type Pending = { resolve: (value: unknown) => void; reject: (error: unknown) => void; timer: NodeJS.Timeout };
 
 export class DaemonClient {
   private socket: Socket;
@@ -152,10 +148,7 @@ export class DaemonClient {
  * path cannot leak it. Tri-state on purpose: a daemon reply of `undefined`
  * still counts as called and must not run the local fallback on top.
  */
-export async function daemonCall<T>(
-  method: string,
-  params: Record<string, unknown> = {},
-): Promise<{ called: true; result: T } | { called: false }> {
+export async function daemonCall<T>(method: string, params: Record<string, unknown> = {}): Promise<{ called: true; result: T } | { called: false }> {
   const running = await connectOrUndefined();
   if (!running) return { called: false };
   try {
