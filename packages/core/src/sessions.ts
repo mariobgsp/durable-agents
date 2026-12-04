@@ -726,15 +726,8 @@ export async function compactSession(id: string): Promise<boolean> {
 export async function transcript(id: string): Promise<WireMsg[]> {
   const conversation = await conversationOf(id);
   if (!conversation) return [];
-  // Two wall-time spans (measurement only): the SQLite view read, then the CPU build.
-  // The split is the point — it separates store IO from transcript shaping.
-  const viewStarted = Date.now();
   const view = await conversation.viewState(context);
-  log.debug("io.span", { span: "transcript.view", ms: Date.now() - viewStarted });
-  const buildStarted = Date.now();
-  const msgs = entriesToMsgs(view.value.entries);
-  log.debug("io.span", { span: "transcript.build", ms: Date.now() - buildStarted });
-  return msgs;
+  return entriesToMsgs(view.value.entries);
 }
 
 /**
