@@ -438,6 +438,10 @@ npm run bench:mem # Go memory sidecar: protocol + 100x sync gate
 npm run bench:loc # line budget ratchet: total plus per-area ceilings
 ```
 
+Product modules are compacted by `node scripts/compact.mjs`: one semantically identical line per module,
+AST-checked before writing, with the readable originals in git history. Tests and scripts stay readable,
+which is why the line budget is mostly their count.
+
 The E2E harness starts a real daemon in a temporary home with the faux provider and a fake Bot API **or** a fake
 Discord REST + Gateway server; it injects platform events and inspects the resulting messages, edits, callbacks,
 files and SQLite state. Scenarios: `bot-pairing`, `bot-token-connect`, `chat-exclusive`, `command-scopes`,

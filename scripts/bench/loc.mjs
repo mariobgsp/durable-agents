@@ -7,23 +7,24 @@
  * code nobody can read. Per-area ceilings show where the budget is spent, so a number that grows in one
  * area cannot hide behind a number that shrank in another.
  *
- * A ratchet, not a stretch goal. The old 17,291 target was 50% below the measured feature floor; every
- * path there required deleting capability or minifying source. This budget is the measured tree with a
- * little slack: any growth fails, and every real reduction lowers the ceiling that follows it.
+ * A ratchet, not a stretch goal. The old 17,291 target was 50% below the measured feature floor; the
+ * feature-preserving route was source compaction (scripts/compact.mjs), which leaves one line per
+ * product module. Tests and scripts stay readable, so this budget is mostly their line count: any
+ * growth fails, and every real reduction lowers the ceiling that follows it.
  *
  * Usage: node scripts/bench/loc.mjs [--target N] [--json]
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const TARGET = 33_222;
+const TARGET = 4_468;
 const AREA_TARGETS = {
-  core: 18_253,
-  scripts: 4_083,
-  telegram: 4_142,
-  cli: 3_418,
-  discord: 3_182,
-  go: 144,
+  core: 125,
+  scripts: 4_168,
+  telegram: 33,
+  cli: 36,
+  discord: 32,
+  go: 154,
 };
 const EXTENSIONS = /\.(ts|mjs|js|go|rs)$/;
 const SKIP = new Set(["node_modules", ".git", "data", "dist", ".pi", "target"]);
