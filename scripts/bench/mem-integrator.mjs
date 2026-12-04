@@ -7,7 +7,7 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { connect } from "node:net";
@@ -15,7 +15,8 @@ import { connect } from "node:net";
 const ROOT = resolve(import.meta.dirname, "../..");
 const GO = process.env.GO ?? [join(homedir(), ".local/go/bin/go"), "go"].find((bin) => bin === "go" || existsSync(bin));
 const BIN = join(tmpdir(), "mem-integrator-gate");
-execFileSync(GO, ["build", "-o", BIN, "./cmd/mem-integrator"], { cwd: ROOT, stdio: "inherit" });
+execFileSync(GO, ["build", "-trimpath", "-ldflags=-s -w", "-o", BIN, "./cmd/mem-integrator"], { cwd: ROOT, stdio: "inherit" });
+const binaryKb = Math.round(statSync(BIN).size / 1024);
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const dir = mkdtempSync(join(tmpdir(), "mem-integrator-gate-"));
@@ -91,7 +92,7 @@ try {
   assert.ok(lines <= 144, "Go sidecar must stay at or below half the 289-line Rust original");
   assert.ok(!existsSync(join(ROOT, "crates")), "the Rust crate is gone");
   console.log(bench);
-  console.log("PASS mem-integrator: protocol, dedupe, recall, socket, " + speedup.toFixed(1) + "x, " + lines + " lines");
+  console.log("PASS mem-integrator: protocol, dedupe, recall, socket, " + speedup.toFixed(1) + "x, " + lines + " lines, " + binaryKb + " KB");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { startHarness } from "../harness.mjs";
+import { scenario } from "../harness.mjs";
 
 const CONFIG = {
   version: 1,
@@ -19,32 +19,24 @@ const CONFIG = {
   },
 };
 
-export default {
-  name: "sudo-run-fixed",
-  async run() {
-    const h = await startHarness({
-      script: [
-        { toolCall: { name: "sudo", arguments: { action: "run", command: ["/bin/echo", "root"] } } },
-        { text: "root is off" },
-      ],
-      agents: [{ id: "helper", name: "Helper" }],
-    });
-    try {
-      await writeFile(resolve(h.home, "sudo.json"), JSON.stringify(CONFIG, null, 2) + "\n", { mode: 0o600 });
-      h.text("main", 100, "run as root");
-      await h.waitFor(
-        () =>
-          h.fake.edits("main").find((entry) => entry.text.includes("root is off")) ??
-          h.fake.sent("main").find((entry) => entry.text.includes("root is off")),
-        25_000,
-        "the fixed-mode refusal answer",
-      );
-      assert.ok(
-        !h.fake.sent("main").some((entry) => entry.text.includes("Run this command as root")),
-        "fixed mode never asks to approve a root command",
-      );
-    } finally {
-      await h.stop();
-    }
-  },
-};
+export default scenario("sudo-run-fixed", {
+  script: [
+    { toolCall: { name: "sudo", arguments: { action: "run", command: ["/bin/echo", "root"] } } },
+    { text: "root is off" },
+  ],
+  agents: [{ id: "helper", name: "Helper" }],
+}, async (h) => {
+  await writeFile(resolve(h.home, "sudo.json"), JSON.stringify(CONFIG, null, 2) + "\n", { mode: 0o600 });
+  h.text("main", 100, "run as root");
+  await h.waitFor(
+    () =>
+      h.fake.edits("main").find((entry) => entry.text.includes("root is off")) ??
+      h.fake.sent("main").find((entry) => entry.text.includes("root is off")),
+    25_000,
+    "the fixed-mode refusal answer",
+  );
+  assert.ok(
+    !h.fake.sent("main").some((entry) => entry.text.includes("Run this command as root")),
+    "fixed mode never asks to approve a root command",
+  );
+});
