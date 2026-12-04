@@ -22,6 +22,7 @@ const TARGETS = [
   "packages/discord/src",
   "packages/cli/src",
   "packages/cli/bin",
+  "cmd",
   "scripts",
   "deploy",
   "docs",

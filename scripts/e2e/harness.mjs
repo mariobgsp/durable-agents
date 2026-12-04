@@ -409,4 +409,19 @@ export async function startHarness(options = {}) {
   };
 }
 
+/** One standard scenario: start the harness, run the body, always stop. */
+export function scenario(name, options, body) {
+  return {
+    name,
+    async run() {
+      const h = await startHarness(options);
+      try {
+        await body(h);
+      } finally {
+        await h.stop();
+      }
+    },
+  };
+}
+
 export { ROOT };

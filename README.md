@@ -409,6 +409,18 @@ CLI). The systemd unit sets `MemoryHigh=1700M`, `MemoryMax=2G`, `MemorySwapMax=1
 defaults with a sudo operation, and never overwrites a custom value. This host already had zram0 (zstd) and
 swappiness 150.
 
+### Memory sidecar (Go)
+
+`cmd/mem-integrator` is a standalone stdio/unix-socket helper for small devices, not a daemon dependency: it
+appends a memory line with exact dedupe (`sync`) and answers substring recall (`recall`). It is the former Rust
+integrator ported to Go — 144 lines against 289 — with a per-file index and append handle that replaces the old
+whole-file read on every sync. Measured at 20,000 lines: 6,775 ms → 18 ms (376x).
+
+Protocol is newline JSON on stdio, or `--socket PATH`: `{"id":1,"op":"ping"}`,
+`{"id":2,"op":"sync","file":"…","line":"- fact"}`, `{"id":3,"op":"recall","file":"…","query":"fact","limit":5}`.
+Build small with `go build -trimpath -ldflags "-s -w" -o mem-integrator ./cmd/mem-integrator`; `npm run bench:mem`
+drives protocol, dedupe, socket and the ≥100x gate.
+
 ## Branches
 
 Two long-lived branches: changes are committed to `develop`, and `main` only receives merges from `develop`
@@ -422,7 +434,13 @@ refused by the `branch-guard` workflow. Details, the definition of "tested" and 
 npm run check     # tsc + language lint
 npm run e2e       # forty-three scenarios, offline
 npm run bench     # the five-agent memory gate
+npm run bench:mem # Go memory sidecar: protocol + 100x sync gate
+npm run bench:loc # line budget ratchet: total plus per-area ceilings
 ```
+
+Product modules are compacted by `node scripts/compact.mjs`: one semantically identical line per module,
+AST-checked before writing, with the readable originals in git history. Tests and scripts stay readable,
+which is why the line budget is mostly their count.
 
 The E2E harness starts a real daemon in a temporary home with the faux provider and a fake Bot API **or** a fake
 Discord REST + Gateway server; it injects platform events and inspects the resulting messages, edits, callbacks,
