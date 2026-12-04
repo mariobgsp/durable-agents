@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { startHarness } from "../harness.mjs";
+import { sleep, startHarness } from "../harness.mjs";
 
 /**
  * The Discord path keeps its own pending-question map; this scenario proves the approve button resumes
@@ -22,10 +22,6 @@ const CONFIG = {
     memory: [["/usr/bin/sync"], ["/usr/bin/sysctl", "-w", "vm.drop_caches=3"]],
   },
 };
-
-function sleep(ms) {
-  return new Promise((done) => setTimeout(done, ms));
-}
 
 export default {
   name: "discord-sudo",

@@ -11,7 +11,7 @@ import { Ipc, sleep } from "./ipc.mjs";
 import { startFakeTelegram } from "./fake-telegram.mjs";
 import { startFakeDiscord } from "./fake-discord.mjs";
 
-export { Ipc };
+export { Ipc, sleep };
 
 const ROOT = resolve(import.meta.dirname, "../..");
 const TOOLS = ["read", "write", "edit", "bash", "terminal", "coding", "codemode", "browser", "vault", "question", "discord", "create_file", "create_pdf", "publish_file"];
@@ -116,6 +116,10 @@ export async function startHarness(options = {}) {
         models: { registered: ["e2e"], default: { provider: "e2e", modelId: "faux-vision" } },
         defaults: { cwd: resolve(home, "work"), permissions: "full", telegramBot: telegramBots[0]?.label ?? "main", tools: TOOLS },
         limits: { maxConcurrentRuns: 5, queuedRuns: 20, maxAgents: 25, maxBots: 10, codemodeMemoryMb: 128, browserIdleMinutes: 5 },
+        // Retention runs at every boot. A scenario that ages a thread past the default window would
+        // have it pruned by the boot sweep before the command under test ever ran, so it can hold
+        // retention back here and lower the window at runtime.
+        storage: { auto: true, pruneAfterDays: 3, purgeAfterDays: 3, intervalHours: 6, ...(options.storage ?? {}) },
         chat: { active: platform },
         telegram: {
           apiBase: telegramFake?.base ?? "https://api.telegram.org",
@@ -324,7 +328,11 @@ export async function startHarness(options = {}) {
     telegramFake,
     discordFake,
     agents,
-    client,
+    // A getter, not a snapshot: restart() swaps the connection underneath, and a scenario that reads
+    // h.client afterwards must not keep talking to the dead socket.
+    get client() {
+      return client;
+    },
     log: () => log,
     send,
     text,
@@ -337,6 +345,43 @@ export async function startHarness(options = {}) {
     spans,
     timed,
     spanSummary,
+    /**
+     * Wait until no thread is active any more.
+     *
+     * A restart re-derives activity with a grace period, so a prune issued immediately after one can
+     * see a thread still marked active and skip it. Waiting for the fleet to report no work is the
+     * same condition the prune uses.
+     */
+    settle: async (timeoutMs = 20_000) => {
+      await sleep(400);
+      const until = Date.now() + timeoutMs;
+      while (Date.now() < until) {
+        const snapshot = await client.request("fleet.snapshot");
+        if ((snapshot?.totals?.working ?? 0) === 0) return;
+        await sleep(100);
+      }
+      throw new Error("threads stayed active");
+    },
+    /**
+     * Age one stored thread, the way time would.
+     *
+     * A store answers reads from its in-memory map, so a row written behind a running daemon is not
+     * observed; the caller restarts after this. That is the same rule a real restart follows, which is
+     * what makes the assertion meaningful.
+     */
+    ageSession: async (id, patch) => {
+      const { DatabaseSync } = await import("node:sqlite");
+      const db = new DatabaseSync(resolve(home, "app.sqlite"));
+      try {
+        const row = db.prepare("SELECT value FROM state_rows WHERE store = 'sessions' AND id = ?").get(String(id));
+        if (!row) throw new Error("no stored session " + id);
+        const record = JSON.parse(String(row.value));
+        Object.assign(record, patch);
+        db.prepare("UPDATE state_rows SET value = ? WHERE store = 'sessions' AND id = ?").run(JSON.stringify(record), String(id));
+      } finally {
+        db.close();
+      }
+    },
     /** Replace the process, keep the home: the durable run and the transport state must survive it. */
     restart: async (options = {}) => {
       client.close();

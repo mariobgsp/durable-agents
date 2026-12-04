@@ -62,7 +62,7 @@ policy, not the prompt.
 
 ## Links and fleet
 
-data/mesh.json is a bounded index of the newest 1000 links. A link stores the batch, from, to, both thread ids,
+data/app.sqlite holds the mesh links as rows (store "mesh.links"), bounded to the newest 1000. A link stores the batch, from, to, both thread ids,
 submission id, request id, status, hop, a short preview and timestamps. It is not the transcript: the transcript
 is the source of truth, and the preview is capped to 160 characters.
 
@@ -95,7 +95,7 @@ display and task-summary data, not a second usage source.
 
 cron.ts parses five fields plus the usual aliases and evaluates them in the server's local time zone. It scans
 day by day and then at most 1440 minutes on a matching day; an expression with no run within five years is
-rejected. The scheduler is one 15-second interval reading data/schedules.json.
+rejected. The scheduler is one 15-second interval reading the schedule rows in data/app.sqlite.
 
 A run is skipped, with a visible schedule.note, when its thread is still working. Automatic request ids are keyed
 to the due minute, so a repeated tick or a crash cannot submit the same run twice. nextRunAt is recomputed from

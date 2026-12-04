@@ -272,7 +272,8 @@ process with the daemon's OS permissions, so the server command is trusted code;
 
 ## Thread storage
 
-New threads are one row in `sessions.json` plus a conversation in SQLite; the index is written atomically. Stale
+New threads are one row in the state table plus a conversation in SQLite; the row is written before the
+call returns, and a read is answered from memory. Stale
 threads are handled without loading conversations in bulk:
 
 ~~~bash
@@ -315,7 +316,7 @@ Learning is autonomous, and it does not depend on one thread being quiet:
   cheap model call over its last 40 messages.
 - **Sweep.** At boot (45 s after start) and every `learning.sweepMinutes` (default 30), the daemon walks the 25
   newest live threads, newest first, and distils the ones whose message count moved since the last pass. This is
-  the part that survives restarts: the idle timer lives in memory, the sweep reads `learnings.json`.
+  the part that survives restarts: the idle timer lives in memory, the sweep reads the learned state row.
 - **Consolidation.** When an agent's lessons file outgrows the render limit (12), it is rewritten: duplicates,
   obsolete and one-task lessons are merged away by one model call. Appending is how an agent learns; rewriting is
   how it forgets. An answer that would empty the file is ignored.
@@ -346,9 +347,10 @@ nothing is written while a thread is still running.
   secrets/telegram.json        Telegram bot tokens, 0600 (inactive when Discord is active)
   secrets/discord.json         Discord bot tokens, 0600 (inactive when Telegram is active)
   app.sqlite                   durable conversations, tasks, entries
-  sessions.json                thread index (also mesh.json, schedules.json, usage.jsonl, system.json)
+  app.sqlite                   thread, mesh and schedule rows (state_rows), plus every conversation
+  sessions.json                only an older home: imported into app.sqlite once at boot, then unused
   preferences.md               fleet-wide owner preferences, rendered into every agent prompt
-  learnings.json               which threads the learning layer already distilled
+                               what the learning layer already distilled lives in app.sqlite too
   agents/<id>/                 agent.json, AGENT.md, SOUL.md, MEMORY.md, LESSONS.md, .history/
   artifacts/<conversation>/    generated files
   vault/                       AES-256-GCM secrets and key

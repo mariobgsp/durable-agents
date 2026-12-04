@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { startHarness } from "../harness.mjs";
+import { sleep, startHarness } from "../harness.mjs";
 
 /**
  * The owner approves a cleanup: the question carries the detected OS, the commands and the size preview;
@@ -29,10 +29,6 @@ const CONFIG = {
     ],
   },
 };
-
-function sleep(ms) {
-  return new Promise((done) => setTimeout(done, ms));
-}
 
 async function readLog(home) {
   return readFile(resolve(home, "logs/daemon.log"), "utf8").catch(() => "");

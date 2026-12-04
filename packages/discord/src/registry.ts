@@ -1,12 +1,13 @@
-import { atomicWriteJson, maskSecret, validBotLabel } from "../../core/src/bot-shared.ts";
-import { readJsonFile } from "../../core/src/store-utils.ts";
+import { maskSecret, validBotLabel } from "../../core/src/bot-shared.ts";
 import { discordBotsPath } from "../../core/src/paths.ts";
+import { createBotRegistry, type BotFile } from "../../telegram/src/bot-store.ts";
 
 /**
  * The Discord bot registry. A token is the only secret here; every public read masks it.
  *
  * Unlike Telegram, a Discord bot is a connection to the fleet, not an agent's private bot. The optional
- * defaultAgent is where DMs and unbound threads go; a thread can override it with /agent.
+ * defaultAgent is where DMs and unbound threads go; a thread can override it with /agent. The file itself
+ * comes from the shared store.
  */
 export type DiscordBotRecord = {
   label: string;
@@ -18,11 +19,7 @@ export type DiscordBotRecord = {
   defaultAgent?: string;
 };
 
-export type DiscordRegistry = {
-  version: 1;
-  default: string;
-  bots: DiscordBotRecord[];
-};
+export type DiscordRegistry = BotFile<DiscordBotRecord>;
 
 export class DiscordRegistryError extends Error {
   constructor(message: string) {
@@ -30,6 +27,27 @@ export class DiscordRegistryError extends Error {
     this.name = "DiscordRegistryError";
   }
 }
+
+const store = createBotRegistry<DiscordBotRecord>({
+  path: discordBotsPath,
+  error: (message) => new DiscordRegistryError(message),
+  parse: (bot) =>
+    typeof bot.label === "string" &&
+    typeof bot.token === "string" &&
+    typeof bot.applicationId === "string" &&
+    typeof bot.botId === "string" &&
+    typeof bot.username === "string"
+      ? {
+          label: bot.label,
+          token: bot.token,
+          applicationId: bot.applicationId,
+          botId: bot.botId,
+          username: bot.username,
+          enabled: bot.enabled !== false,
+          ...(typeof bot.defaultAgent === "string" ? { defaultAgent: bot.defaultAgent } : {}),
+        }
+      : undefined,
+});
 
 export function validDiscordLabel(label: string): boolean {
   return validBotLabel(label);
@@ -39,100 +57,38 @@ export function maskDiscordToken(token: string): string {
   return maskSecret(token, 5, 12);
 }
 
-export async function loadDiscordRegistry(): Promise<DiscordRegistry> {
-  try {
-    const parsed = (await readJsonFile(discordBotsPath, {})) as Partial<DiscordRegistry>;
-    return {
-      version: 1,
-      default: typeof parsed.default === "string" ? parsed.default : "",
-      bots: Array.isArray(parsed.bots)
-        ? parsed.bots.filter(
-            (bot): bot is DiscordBotRecord =>
-              Boolean(bot) &&
-              typeof bot.label === "string" &&
-              typeof bot.token === "string" &&
-              typeof bot.applicationId === "string" &&
-              typeof bot.botId === "string" &&
-              typeof bot.username === "string",
-          ).map((bot) => ({ ...bot, enabled: bot.enabled !== false }))
-        : [],
-    };
-  } catch {
-    return { version: 1, default: "", bots: [] };
-  }
-}
+export const loadDiscordRegistry = store.load;
 
-export async function saveDiscordRegistry(registry: DiscordRegistry): Promise<void> {
-  await atomicWriteJson(discordBotsPath, registry);
-}
+export const saveDiscordRegistry = store.save;
 
-export function discordBotByLabel(registry: DiscordRegistry, label: string): DiscordBotRecord | undefined {
-  return registry.bots.find((bot) => bot.label === label);
-}
+export const discordBotByLabel = store.byLabel;
 
-export function defaultDiscordBot(registry: DiscordRegistry): DiscordBotRecord | undefined {
-  return discordBotByLabel(registry, registry.default) ?? registry.bots[0];
-}
+export const defaultDiscordBot = store.primary;
 
-export async function addDiscordBot(record: Omit<DiscordBotRecord, "enabled"> & { enabled?: boolean }): Promise<DiscordRegistry> {
-  const registry = await loadDiscordRegistry();
-  if (!validDiscordLabel(record.label)) throw new DiscordRegistryError("label must be lower-case letters, digits and dashes (max 32)");
-  if (registry.bots.some((bot) => bot.label === record.label)) throw new DiscordRegistryError("a bot labelled " + record.label + " already exists");
-  if (registry.bots.some((bot) => bot.token === record.token)) throw new DiscordRegistryError("this token is already registered under another label");
-  registry.bots.push({ ...record, enabled: record.enabled ?? true });
-  if (!registry.default) registry.default = record.label;
-  await saveDiscordRegistry(registry);
-  return registry;
-}
+export const addDiscordBot = store.add;
 
-export async function removeDiscordBot(label: string): Promise<DiscordRegistry> {
-  const registry = await loadDiscordRegistry();
-  if (!discordBotByLabel(registry, label)) throw new DiscordRegistryError("no bot labelled " + label);
-  registry.bots = registry.bots.filter((bot) => bot.label !== label);
-  if (registry.default === label) registry.default = registry.bots[0]?.label ?? "";
-  await saveDiscordRegistry(registry);
-  return registry;
-}
+export const removeDiscordBot = store.remove;
 
-export async function setDefaultDiscordBot(label: string): Promise<DiscordRegistry> {
-  const registry = await loadDiscordRegistry();
-  if (!discordBotByLabel(registry, label)) throw new DiscordRegistryError("no bot labelled " + label);
-  registry.default = label;
-  await saveDiscordRegistry(registry);
-  return registry;
-}
+export const setDefaultDiscordBot = store.setDefault;
 
-export async function setDiscordBotEnabled(label: string, enabled: boolean): Promise<DiscordRegistry> {
-  const registry = await loadDiscordRegistry();
-  const bot = discordBotByLabel(registry, label);
-  if (!bot) throw new DiscordRegistryError("no bot labelled " + label);
-  bot.enabled = enabled;
-  await saveDiscordRegistry(registry);
-  return registry;
-}
+export const setDiscordBotEnabled = store.setEnabled;
 
 export async function setDiscordBotDefaultAgent(label: string, agentId: string | null): Promise<DiscordRegistry> {
-  const registry = await loadDiscordRegistry();
-  const bot = discordBotByLabel(registry, label);
-  if (!bot) throw new DiscordRegistryError("no bot labelled " + label);
-  if (agentId) bot.defaultAgent = agentId;
-  else delete bot.defaultAgent;
-  await saveDiscordRegistry(registry);
-  return registry;
+  return store.update(label, (bot) => {
+    if (agentId) bot.defaultAgent = agentId;
+    else delete bot.defaultAgent;
+  });
 }
 
 export async function updateDiscordBotIdentity(
   label: string,
   identity: { applicationId: string; botId: string; username: string },
 ): Promise<DiscordRegistry> {
-  const registry = await loadDiscordRegistry();
-  const bot = discordBotByLabel(registry, label);
-  if (!bot) throw new DiscordRegistryError("no bot labelled " + label);
-  bot.applicationId = identity.applicationId;
-  bot.botId = identity.botId;
-  bot.username = identity.username;
-  await saveDiscordRegistry(registry);
-  return registry;
+  return store.update(label, (bot) => {
+    bot.applicationId = identity.applicationId;
+    bot.botId = identity.botId;
+    bot.username = identity.username;
+  });
 }
 
 export function publicDiscordRegistry(registry: DiscordRegistry): Omit<DiscordRegistry, "bots"> & {

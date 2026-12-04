@@ -35,19 +35,17 @@ export function json(value: unknown): void {
   process.stdout.write(JSON.stringify(value, null, 2) + "\n");
 }
 
-export function table(headers: string[], rows: string[][]): void {
-  const widths = headers.map((header, column) =>
-    Math.max(header.length, ...rows.map((row) => (row[column] ?? "").length)),
-  );
-  const line = (cells: string[]): string =>
-    cells.map((cell, column) => cell.padEnd(widths[column] ?? cell.length)).join("  ").trimEnd();
-  print(paint("dim", line(headers)));
-  for (const row of rows) print(line(row));
+/** Aligned columns as one block of text, so a caller can print it with other lines in one answer. */
+export function tableText(headers: string[], rows: string[][]): string {
+  const widths = headers.map((header, column) => Math.max(header.length, ...rows.map((row) => (row[column] ?? "").length)));
+  const line = (cells: string[]): string => cells.map((cell, column) => cell.padEnd(widths[column] ?? cell.length)).join("  ").trimEnd();
+  return [paint("dim", line(headers)), ...rows.map(line)].join("\n");
 }
 
-export function kv(rows: [string, string][]): void {
+/** Aligned key/value rows, same contract as tableText. */
+export function kvText(rows: [string, string][]): string {
   const width = Math.max(0, ...rows.map(([key]) => key.length));
-  for (const [key, value] of rows) print(paint("dim", key.padEnd(width)) + "  " + value);
+  return rows.map(([key, value]) => paint("dim", key.padEnd(width)) + "  " + value).join("\n");
 }
 
 export function bytes(value: number): string {

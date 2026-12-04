@@ -111,11 +111,6 @@ export function enableBench(): void {
   handle.setResponses(Array.from({ length: 200 }, () => factory));
 }
 
-export function e2eState(): { callCount: number; pending: number; calibrationMs: number } {
-  if (!handle) return { callCount: 0, pending: 0, calibrationMs };
-  return { callCount: handle.state.callCount, pending: handle.getPendingResponseCount(), calibrationMs };
-}
-
 /** Text of a content value: a string, one block, or a list of blocks. */
 function textOf(value: unknown): string {
   if (typeof value === "string") return value;

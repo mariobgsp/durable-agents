@@ -108,8 +108,26 @@ export const agentsDir = resolve(dataDir, "agents");
  * every open tab reads. The listener is deliberately only a notification; the fleet computes the new
  * snapshot from the files.
  */
-const { subscribe: subscribeAgents, emit: emitAgents } = createListeners();
+const { subscribe: subscribeAgents, emit: notifyAgents } = createListeners();
 export { subscribeAgents };
+
+/**
+ * Records are read on every tool call and every message, but they change only when the app writes one.
+ * The cache is per id and dropped by the same call that notifies listeners, so an in-app change is
+ * visible immediately; a hand edit to agent.json is picked up by the next reload, which is what
+ * reload is for. The persona docs (AGENT.md, SOUL.md, memory) are never cached.
+ */
+const recordCache = new Map<string, AgentRecord>();
+
+function emitAgents(): void {
+  recordCache.clear();
+  notifyAgents();
+}
+
+/** Drop the record cache: used by reload and boot after the files may have been edited by hand. */
+export function invalidateAgents(): void {
+  recordCache.clear();
+}
 
 /** What a new agent gets: the same tool set pi ships with, including code mode. */
 export const DEFAULT_AGENT_TOOLS = ["read", "write", "edit", "bash", "terminal", "coding", "codemode", "discord", "sudo"] as const;
@@ -160,6 +178,8 @@ const writeText = writeTextFileAtomic;
 const queueMemoryWrite = createKeyedSerializer();
 
 async function readRecord(id: string): Promise<AgentRecord | null> {
+  const cached = recordCache.get(id);
+  if (cached) return cached;
   const raw = await readText(resolve(dirOf(id), "agent.json"));
   if (!raw) return null;
   let parsed: Partial<AgentRecord>;
@@ -168,10 +188,18 @@ async function readRecord(id: string): Promise<AgentRecord | null> {
   } catch {
     return null;
   }
-  // The two fallbacks are independent (model catalog vs config), so resolve them together.
-  // Started only after the early returns: a missing/corrupt record must not leave a floating promise.
-  const [fallback, defaultLevel] = await Promise.all([resolveDefaultModel(), defaultThinkingLevel()]);
-  return {
+  // A record that already names its model needs no fallback: resolving the catalog and the config
+  // once per read, per agent, per tool call was most of the cost of reading a record.
+  const complete =
+    typeof parsed.provider === "string" &&
+    parsed.provider.length > 0 &&
+    typeof parsed.modelId === "string" &&
+    parsed.modelId.length > 0 &&
+    isThinkingLevel(parsed.thinkingLevel);
+  const [fallback, defaultLevel] = complete
+    ? [{ provider: "", modelId: "" }, parsed.thinkingLevel as ThinkingLevel]
+    : await Promise.all([resolveDefaultModel(), defaultThinkingLevel()]);
+  const record: AgentRecord = {
     id: typeof parsed.id === "string" && parsed.id ? parsed.id : id,
     name: typeof parsed.name === "string" && parsed.name ? parsed.name : id,
     provider: typeof parsed.provider === "string" && parsed.provider ? parsed.provider : fallback.provider,
@@ -212,6 +240,8 @@ async function readRecord(id: string): Promise<AgentRecord | null> {
     telegramBot:
       typeof parsed.telegramBot === "string" && parsed.telegramBot ? parsed.telegramBot : undefined,
   };
+  recordCache.set(id, record);
+  return record;
 }
 
 export async function listAgents(): Promise<AgentRecord[]> {

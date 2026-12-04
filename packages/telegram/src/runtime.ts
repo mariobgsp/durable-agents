@@ -1,8 +1,9 @@
 import { context, harnessInstance } from "../../core/src/harness.ts";
 import { activeIds } from "../../core/src/activity.ts";
 import { shortAge } from "../../core/src/format.ts";
-import { phaseLabel, progressLine } from "../../core/src/progress.ts";
+import { phaseLabel } from "../../core/src/progress.ts";
 import { sleepBackoff } from "../../core/src/retry.ts";
+import { awaitIdle, botsMethods, outcomeOf, readArtifacts, retryStart, runTurn } from "./chat-runtime.ts";
 import { listAgents, readAgent, readMemory, isThinkingLevel, THINKING_LEVELS, applyThinkingLevel, type AgentRecord, type ThinkingLevel } from "../../core/src/agents.ts";
 import { distillSession } from "../../core/src/learnings.ts";
 import { readConfig } from "../../core/src/config.ts";
@@ -32,7 +33,6 @@ import {
 import { usageReport } from "../../core/src/usage.ts";
 import { openEventStream } from "../../core/src/stream.ts";
 import type { WireMsg } from "../../core/src/wire.ts";
-import { readArtifact } from "../../core/src/artifacts.ts";
 import type { Check } from "../../core/src/verify.ts";
 import type { AttachmentDraft } from "../../core/src/attachments.ts";
 import { BotApi, TelegramError } from "./client.ts";
@@ -108,12 +108,6 @@ const STATUS_EDIT_MS = 1200;
  * without a burst of calls.
  */
 const TYPING_REFRESH_MS = 4000;
-
-/** How long a wait for a run to end lasts before the status says so and keeps waiting. */
-const RUN_CHECKPOINT_MS = 10 * 60_000;
-
-/** How long a placed prompt may take to turn into a busy thread before delivery stops waiting for it. */
-const RUN_START_GRACE_MS = 15_000;
 
 /** How long the transcript is re-read after a run ends, in case the commit trails the idle signal. */
 const OUTCOME_GRACE_MS = 10_000;
@@ -210,12 +204,7 @@ export class TelegramRuntime {
   async stop(): Promise<void> {
     this.stopping = true;
     for (const unsubscribe of this.unsubscribers) unsubscribe();
-    for (const handle of this.handles.values()) {
-      handle.stopping = true;
-      handle.abort.abort();
-      await Promise.race([handle.loop?.catch(() => undefined), new Promise((done) => setTimeout(done, 3000))]);
-    }
-    this.handles.clear();
+    for (const label of [...this.handles.keys()]) await this.stopBot(label);
     await this.persist();
   }
 
@@ -254,26 +243,23 @@ export class TelegramRuntime {
    * network that is not there yet can leave a bot permanently down.
    */
   private async startBotWithRetry(label: string): Promise<void> {
-    let attempt = 0;
-    while (!this.stopping && !this.handles.has(label)) {
-      attempt += 1;
-      await sleepBackoff(attempt, { capMs: 30_000 });
-      if (this.stopping) return;
-      try {
+    await retryStart({
+      label,
+      logKey: "telegram",
+      stopping: () => this.stopping,
+      up: () => this.handles.has(label),
+      start: async () => {
         await this.startBot(label);
-      } catch (error) {
-        const fatal = error instanceof TelegramError && (error.status === 401 || error.status === 409);
-        log.warn("telegram.bot_retry", { label, attempt, fatal, ...errorFields(error) });
-        if (fatal) return;
-        continue;
-      }
-      log.info("telegram.bot_retried", { label, attempt });
+        return true;
+      },
+      fatal: (error) => error instanceof TelegramError && (error.status === 401 || error.status === 409),
       // A bot that comes up late owes its chats exactly what the boot path owes them: the restart notice
       // it missed while it was down, and the runs left undelivered by the previous process.
-      await this.reportRestart().catch((error) => log.warn("telegram.restart_report_failed", errorFields(error)));
-      this.recoverDeliveries();
-      return;
-    }
+      onUp: async () => {
+        await this.reportRestart().catch((error) => log.warn("telegram.restart_report_failed", errorFields(error)));
+        this.recoverDeliveries();
+      },
+    });
   }
 
   private async poll(handle: BotHandle): Promise<void> {
@@ -386,38 +372,30 @@ export class TelegramRuntime {
 
   methods(): Record<string, (params: Record<string, unknown>, connection: never) => Promise<unknown>> {
     return {
-      "bots.list": async () => ({ ...publicRegistry(this.registry), status: await this.status() }),
-      "bots.add": async (params) => this.ipcAddBot(params),
-      "bots.remove": async (params) => this.ipcRemoveBot(String(params.label ?? "")),
-      "bots.default": async (params) => {
-        this.registry = await setDefaultBot(String(params.label ?? ""));
-        return publicRegistry(this.registry);
-      },
-      "bots.enable": async (params) => {
-        const label = String(params.label ?? "");
-        this.registry = await setBotEnabled(label, true);
-        await this.startBot(label);
-        return publicRegistry(this.registry);
-      },
-      "bots.disable": async (params) => {
-        const label = String(params.label ?? "");
-        this.registry = await setBotEnabled(label, false);
-        const handle = this.handles.get(label);
-        if (handle) {
-          handle.stopping = true;
-          handle.abort.abort();
-          await Promise.race([handle.loop?.catch(() => undefined), new Promise((done) => setTimeout(done, 3000))]);
-          this.handles.delete(label);
-        }
-        return publicRegistry(this.registry);
-      },
-      "bots.test": async (params) => {
-        const label = String(params.label ?? this.registry.default);
-        const api = this.apiFor(label);
-        const me = await api.getMe();
-        await setHealth(this.state, label, { ok: true, checkedAt: Date.now(), username: me.username });
-        return { label, username: me.username, id: me.id };
-      },
+      ...botsMethods({
+        publicView: () => publicRegistry(this.registry),
+        status: () => this.status(),
+        add: (params) => this.ipcAddBot(params),
+        remove: (label) => this.ipcRemoveBot(label),
+        setDefault: async (label) => {
+          this.registry = await setDefaultBot(label);
+        },
+        enable: async (label) => {
+          this.registry = await setBotEnabled(label, true);
+          await this.startBot(label);
+        },
+        disable: async (label) => {
+          this.registry = await setBotEnabled(label, false);
+          await this.stopBot(label);
+        },
+        test: async (params) => {
+          const label = String(params.label ?? this.registry.default);
+          const api = this.apiFor(label);
+          const me = await api.getMe();
+          await setHealth(this.state, label, { ok: true, checkedAt: Date.now(), username: me.username });
+          return { label, username: me.username, id: me.id };
+        },
+      }),
       "telegram.status": async () => this.status(),
       "telegram.test": async () => {
         if (!this.users.owner) throw new Error("no owner configured");
@@ -426,6 +404,16 @@ export class TelegramRuntime {
         return { messageId: message.message_id, bot: this.registry.default };
       },
     };
+  }
+
+  /** Stop one bot's poller and forget its handle: the one sequence every caller that drops a bot needs. */
+  private async stopBot(label: string): Promise<void> {
+    const handle = this.handles.get(label);
+    if (!handle) return;
+    handle.stopping = true;
+    handle.abort.abort();
+    await Promise.race([handle.loop?.catch(() => undefined), new Promise((done) => setTimeout(done, 3000))]);
+    this.handles.delete(label);
   }
 
   private async ipcAddBot(params: Record<string, unknown>): Promise<unknown> {
@@ -451,13 +439,7 @@ export class TelegramRuntime {
     const agents = (await listAgents()).filter((agent) => agent.telegramBot === label);
     if (agents.length > 0) throw new Error("agents still use this bot: " + agents.map((agent) => agent.id).join(", "));
     this.registry = await removeBot(label);
-    const handle = this.handles.get(label);
-    if (handle) {
-      handle.stopping = true;
-      handle.abort.abort();
-      await Promise.race([handle.loop?.catch(() => undefined), new Promise((done) => setTimeout(done, 3000))]);
-      this.handles.delete(label);
-    }
+    await this.stopBot(label);
     return publicRegistry(this.registry);
   }
 
@@ -1184,72 +1166,17 @@ export class TelegramRuntime {
     if (clearPending(this.state, label, sessionId)) await this.persist();
   }
 
-  /**
-   * Wait for a run to start, then for it to end.
-   *
-   * The conversation's own busy/idle signal is the only one used, because the submission is not trustworthy
-   * here: a follow-up placed into a turn that ended through the question tool settles immediately with the
-   * previous verdict, and trusting that reported "finished" for a run that had not begun — the answer was
-   * then delivered as "(no answer)" while the turn was still working. So: wait until the thread is busy
-   * (bounded, with an early exit when an answer has already landed), then wait for idle, in checkpoints so a
-   * long run keeps its card honest instead of being abandoned.
-   */
-  private async awaitRunEnd(input: {
-    sessionId: string;
-    before: number;
-    assumeStarted?: boolean;
-    onCheckpoint?: (elapsedMs: number) => void;
-  }): Promise<void> {
-    if (!input.assumeStarted && !(await this.waitForStart(input.sessionId, input.before))) return;
-    const started = Date.now();
-    for (;;) {
-      const conversation = await harnessInstance().conversation(Number(input.sessionId) as never, context);
-      if (!conversation) return;
-      const idle = conversation.waitForIdle(context).then(() => "idle" as const, () => "idle" as const);
-      const slice = new Promise<"slice">((resolve) => {
-        const timer = setTimeout(() => resolve("slice"), RUN_CHECKPOINT_MS);
-        timer.unref();
-      });
-      const winner = await Promise.race([idle, slice]);
-      if (winner === "idle") return;
-      input.onCheckpoint?.(Date.now() - started);
-    }
-  }
-
-  /**
-   * Has the turn begun?
-   *
-   * A prompt is placed a moment before the run picks it up, so a single probe answers "idle" for work that
-   * is about to start. Polls until the thread is busy, exits early once an answer is in the transcript, and
-   * gives up after the grace window rather than blocking the delivery of whatever exists.
-   */
-  private async waitForStart(sessionId: string, before: number): Promise<boolean> {
-    const deadline = Date.now() + RUN_START_GRACE_MS;
-    for (;;) {
-      if (await sessionBusy(sessionId)) return true;
-      const entries = await transcript(sessionId);
-      const fresh = entries.length >= before ? entries.slice(before) : entries;
-      if (fresh.some((entry) => entry.role === "assistant" && entry.kind !== "chat.question" && entry.text.trim().length > 0)) return false;
-      if (Date.now() >= deadline) return false;
-      await new Promise((resolve) => setTimeout(resolve, 150));
-    }
-  }
-
-  /** The fresh entries of a run: its question, its answer, and everything a delivery may attach. */
+  /** The fresh entries of a run, read twice when the commit trails the idle signal. */
   private async readOutcome(sessionId: string, before: number): Promise<{ question?: WireMsg; answer?: WireMsg; fresh: WireMsg[] }> {
-    const entries = await transcript(sessionId);
-    // A compacted conversation can be shorter than the index written before the run started; then the whole
-    // transcript is the candidate set rather than nothing at all.
-    const fresh = entries.length >= before ? entries.slice(before) : entries;
-    const question = [...fresh].reverse().find((entry) => entry.kind === "chat.question");
-    const answer = [...fresh]
-      .reverse()
-      .find((entry) => entry.role === "assistant" && entry.kind !== "chat.question" && entry.text.trim().length > 0);
-    return {
-      ...(question ? { question } : {}),
-      ...(answer ? { answer } : {}),
-      fresh,
-    };
+    let outcome = outcomeOf(await transcript(sessionId), before, { answerExcludesQuestions: true });
+    // The commit of the last entry can trail the idle signal by a moment; asking the transcript twice beats
+    // telling the owner "(no answer)" for an answer that is about to exist.
+    const deadline = Date.now() + OUTCOME_GRACE_MS;
+    while (!outcome.question && !outcome.answer && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      outcome = outcomeOf(await transcript(sessionId), before, { answerExcludesQuestions: true });
+    }
+    return outcome;
   }
 
   /**
@@ -1274,15 +1201,7 @@ export class TelegramRuntime {
       await handle.api.editMessage(chatId, placeholderId, html).catch(() => undefined);
     };
 
-    let outcome = await this.readOutcome(sessionId, input.before);
-    // The commit of the last entry can trail the idle signal by a moment; asking the transcript twice beats
-    // telling the owner "(no answer)" for an answer that is about to exist.
-    const deadline = Date.now() + OUTCOME_GRACE_MS;
-    while (!outcome.question && !outcome.answer && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 500));
-      outcome = await this.readOutcome(sessionId, input.before);
-    }
-    const { question, answer, fresh } = outcome;
+    const { question, answer, fresh } = await this.readOutcome(sessionId, input.before);
 
     const conversation = await harnessInstance().conversation(Number(sessionId) as never, context).catch(() => null);
     const conversationId = conversation?.id;
@@ -1498,7 +1417,7 @@ export class TelegramRuntime {
     try {
       // The run was busy when this process found it, so the start gate is already satisfied.
       if (await sessionBusy(pending.sessionId)) {
-        await this.awaitRunEnd({ sessionId: pending.sessionId, before: pending.before, assumeStarted: true });
+        await awaitIdle({ sessionId: pending.sessionId, before: pending.before, assumeStarted: true });
       }
     } finally {
       stopTyping();
@@ -1949,91 +1868,37 @@ export class TelegramRuntime {
       await handle.api.editMessage(chatId, placeholderId, html).catch(() => undefined);
     };
 
-    let stopStream: (() => Promise<void>) | undefined;
-    const seenCalls = new Set<string>();
-    // The status message is edited, never sent: one placeholder carrying the thought and the last calls.
-    const lines: string[] = [];
-    let thinking = "";
-    let phase: string | null = null;
-    let lastStatusAt = 0;
-    let statusTimer: ReturnType<typeof setTimeout> | undefined;
-
-    const paintStatus = (force: boolean): void => {
-      const now = Date.now();
-      const html = liveStatus({ thinking, phase, lines });
-      const wait = STATUS_EDIT_MS - (now - lastStatusAt);
-      if (!force && wait > 0) {
-        // Telegram rate-limits edits per message; coalescing keeps the newest state instead of a burst.
-        statusTimer ??= setTimeout(() => {
-          statusTimer = undefined;
-          paintStatus(false);
-        }, wait);
-        return;
-      }
-      lastStatusAt = now;
-      void edit(html);
-    };
-
     const before = (await transcript(sessionId)).length;
-    // Written before the wait begins: if this process dies now, boot recovery still knows which bubble owes
-    // an answer, and the answer arrives after the restart instead of never.
-    await this.markPending({
-      label: handle.label,
+    await runTurn({
       sessionId,
-      chatId,
-      ...(threadId === undefined ? {} : { threadId }),
-      placeholderId,
-      before,
-      agentId: input.agentId,
-      submissionId: input.submissionId,
-    });
-    // Typing for the whole run, not a five-second flicker: the indicator is what tells the owner the bot is
-    // still working while the status bubble is being rate-limited.
-    const stopTyping = this.startTyping(handle, chatId);
-
-    try {
-      const conversation = await harnessInstance().conversation(Number(sessionId) as never, context);
-      if (conversation) {
-        const stream = await openEventStream(harnessInstance(), conversation.id, context, (frame) => {
-          if (frame.type !== "activity") return;
-          const activity = frame.activity;
-          thinking = activity.thinking ?? "";
-          phase = activity.phase;
-          for (const call of activity.calls) {
-            if (seenCalls.has(call.callId)) continue;
-            seenCalls.add(call.callId);
-            if (call.status === "done") continue;
-            lines.push(progressLine(call.name, call.summary, ": "));
-            if (lines.length > 3) lines.shift();
-          }
-          paintStatus(false);
+      intervalMs: STATUS_EDIT_MS,
+      separator: ": ",
+      logKey: "telegram",
+      paint: (state) => liveStatus(state),
+      edit,
+      // Written before the wait begins: if this process dies now, boot recovery still knows which bubble owes
+      // an answer, and the answer arrives after the restart instead of never.
+      begin: async () => {
+        await this.markPending({
+          label: handle.label,
+          sessionId,
+          chatId,
+          ...(threadId === undefined ? {} : { threadId }),
+          placeholderId,
+          before,
+          agentId: input.agentId,
+          submissionId: input.submissionId,
         });
-        stopStream = stream.stop;
-      }
-    } catch (error) {
-      log.debug("telegram.stream_unavailable", { sessionId, ...errorFields(error) });
-    }
-
-    try {
-      await this.awaitRunEnd({
-        sessionId,
-        before,
-        // A long run keeps its card honest instead of leaving an edit ten minutes old on screen.
-        onCheckpoint: (elapsedMs) => {
-          lines.push("still running · " + shortAge(elapsedMs));
-          if (lines.length > 3) lines.shift();
-          paintStatus(true);
-        },
-      });
-    } finally {
-      stopTyping();
-      await stopStream?.().catch(() => undefined);
-      // A coalesced status edit still pending would land after the answer and wipe it.
-      if (statusTimer) {
-        clearTimeout(statusTimer);
-        statusTimer = undefined;
-      }
-    }
+      },
+      // Typing for the whole run, not a five-second flicker: the indicator is what tells the owner the bot is
+      // still working while the status bubble is being rate-limited.
+      working: () => this.startTyping(handle, chatId),
+      // A long run keeps its card honest instead of leaving an edit ten minutes old on screen.
+      wait: async (checkpoint) => {
+        await awaitIdle({ sessionId, before, checkpoint });
+        return { ok: true, unanswered: false };
+      },
+    });
     this.untrackThinking(sessionId, placeholderId);
 
     // Delivery owns the bubble now. A failure here leaves the pending record in place, so the next boot
@@ -2066,21 +1931,15 @@ export class TelegramRuntime {
     conversationId: number | undefined,
   ): Promise<void> {
     if (conversationId === undefined) return;
-    for (const entry of entries) {
-      for (const artifact of entry.artifacts ?? []) {
-        // readArtifact(conversationId, artifactId): the entry id is NOT the conversation id,
-        // and passing it looked in a directory that never exists, so every file was dropped
-        // without a word. Fail loudly instead.
-        const bytes = await readArtifact(String(conversationId), artifact.id);
-        if (!bytes) {
-          log.warn("telegram.artifact_missing", { artifact: artifact.name, conversationId });
-          continue;
-        }
-        try {
-          await handle.api.sendDocument(chatId, artifact.name, artifact.mimeType, new Uint8Array(bytes), undefined, threadId);
-        } catch (error) {
-          log.warn("telegram.artifact_failed", { artifact: artifact.name, ...errorFields(error) });
-        }
+    for (const file of await readArtifacts(conversationId, entries)) {
+      if (!file.bytes) {
+        log.warn("telegram.artifact_missing", { artifact: file.artifact.name, conversationId });
+        continue;
+      }
+      try {
+        await handle.api.sendDocument(chatId, file.artifact.name, file.artifact.mimeType, new Uint8Array(file.bytes), undefined, threadId);
+      } catch (error) {
+        log.warn("telegram.artifact_failed", { artifact: file.artifact.name, ...errorFields(error) });
       }
     }
   }

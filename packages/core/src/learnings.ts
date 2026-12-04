@@ -1,4 +1,5 @@
-import { readTextFile, writeTextFileAtomic } from "./store-utils.ts";
+import { readFileSync } from "node:fs";
+import { openStore } from "./store.ts";
 import { appendLesson, appendMemory, readLessons, readMemory, writeLessons } from "./agents.ts";
 import { readConfig } from "./config.ts";
 import { log } from "./logger.ts";
@@ -39,21 +40,24 @@ export type LearnResult = {
   error?: string;
 };
 
-type LearnState = Record<string, { at: string; entries: number }>;
+type Learned = { conversationId: string; at: string; entries: number };
 
-async function readState(): Promise<LearnState> {
-  const raw = await readTextFile(learningsPath);
-  if (!raw) return {};
+/** What was already distilled per thread, one row per conversation. */
+const learnings = openStore<Learned>({
+  name: "learnings",
+  id: (value) => value.conversationId,
+  import: readLegacyLearnings,
+});
+
+function readLegacyLearnings(): readonly Learned[] {
   try {
-    const parsed: unknown = JSON.parse(raw);
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as LearnState) : {};
+    const parsed = JSON.parse(readFileSync(learningsPath, "utf8")) as Record<string, { at: string; entries: number }>;
+    return Object.entries(parsed)
+      .filter(([, value]) => typeof value?.at === "string")
+      .map(([conversationId, value]) => ({ conversationId, at: value.at, entries: value.entries }));
   } catch {
-    return {};
+    return [];
   }
-}
-
-async function writeState(state: LearnState): Promise<void> {
-  await writeTextFileAtomic(learningsPath, JSON.stringify(state, null, 2) + "\n");
 }
 
 /** Notes that are already stored, lowercased, for a cheap "is this new" test before appending. */
@@ -280,8 +284,7 @@ export async function distillSession(
     return { ...result, skipped: "too-short" };
   }
 
-  const state = await readState();
-  const previous = state[conversationId];
+  const previous = learnings.get(conversationId);
   if (!options.forced && previous && previous.entries === messages.length) {
     return { ...result, skipped: "unchanged" };
   }
@@ -383,8 +386,7 @@ export async function distillSession(
     }
   }
 
-  state[conversationId] = { at: new Date().toISOString(), entries: messages.length };
-  await writeState(state).catch(() => undefined);
+  learnings.put({ conversationId, at: new Date().toISOString(), entries: messages.length });
   return result;
 }
 

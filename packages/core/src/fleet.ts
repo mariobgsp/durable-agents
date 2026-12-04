@@ -2,7 +2,7 @@ import { activeIds, startedAt as activityStartedAt } from "./activity.ts";
 import { listAgents } from "./agents.ts";
 import { policyOf, type PermissionPolicy } from "./permissions.ts";
 import { listLinks, type MeshLink } from "./mesh.ts";
-import { activityOf, ownedThreads } from "./roster.ts";
+import { activityOf, ownedThreads, threadsByAgent } from "./roster.ts";
 import { allSessionRecords } from "./sessions.ts";
 import { scheduleSummary, scheduleTimezone, type ScheduleStatus } from "./schedules.ts";
 
@@ -108,13 +108,20 @@ export async function fleetSnapshot(): Promise<FleetSnapshot> {
     scheduleSummary(),
   ]);
   const threads = ownedThreads(records);
+  const grouped = threadsByAgent(threads);
+  const schedulesByAgent = new Map<string, FleetSchedule[]>();
+  for (const schedule of schedules) {
+    const list = schedulesByAgent.get(schedule.agentId);
+    if (list) list.push(schedule);
+    else schedulesByAgent.set(schedule.agentId, [schedule]);
+  }
   const active = activeIds();
   const activeSet = new Set(active);
   const fleetLinks = links.slice(0, 30).map((link) => toFleetLink(link, activeSet));
 
   const rows: FleetAgent[] = agents.map((agent) => {
-    const activity = activityOf(agent, threads, active, activityStartedAt);
-    const mine = threads.filter((thread) => thread.agentId === agent.id);
+    const mine = grouped.get(agent.id) ?? [];
+    const activity = activityOf(agent, mine, active, activityStartedAt);
     const lastActiveAt = mine.reduce<number | null>(
       (latest, thread) => (latest === null || thread.updatedAt > latest ? thread.updatedAt : latest),
       activity.since,
@@ -124,7 +131,7 @@ export async function fleetSnapshot(): Promise<FleetSnapshot> {
     const activeLinks = fleetLinks.filter(
       (link) => (link.from === agent.id || link.to === agent.id) && link.active,
     ).length;
-    const ownSchedules = schedules.filter((schedule) => schedule.agentId === agent.id);
+    const ownSchedules = schedulesByAgent.get(agent.id) ?? [];
     const next = ownSchedules
       .filter((schedule) => schedule.enabled && schedule.nextRunAt !== undefined)
       .toSorted((a, b) => (a.nextRunAt ?? 0) - (b.nextRunAt ?? 0))[0];
@@ -142,7 +149,7 @@ export async function fleetSnapshot(): Promise<FleetSnapshot> {
       since: activity.since,
       activeThreads: activity.active.map(toThread),
       currentThread: activity.current ? toThread(activity.current) : null,
-      threadCount: mine.length,
+      threadCount: activity.count,
       lastActiveAt,
       links: { inbound, outbound, active: activeLinks },
       schedules: {

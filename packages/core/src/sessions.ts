@@ -1,6 +1,5 @@
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname } from "node:path";
 import { log } from "./logger.ts";
 import type { AgentChange, Conversation, ConversationId, EntryId, ToolRegistration } from "@earendil-works/pi-durable";
 import { appendMemory, readAgent, readMemory, renderInstructions, writeAgent, type ThinkingLevel } from "./agents.ts";
@@ -28,6 +27,7 @@ import { fileTools } from "./file-tools.ts";
 import { webSearchTool } from "./search.ts";
 import { DEFAULT_MODEL_ID, DEFAULT_PROVIDER, models, resolveDefaultModel, type ModelRef } from "./models.ts";
 import { sessionsPath } from "./paths.ts";
+import { openStore } from "./store.ts";
 import { purgeConversation } from "./storage.ts";
 import { removeArtifacts } from "./artifacts.ts";
 import { entriesToMsgs, entryToMsg } from "./transcript.ts";
@@ -137,40 +137,26 @@ export function conversationIdFromParam(raw: string | null | undefined): Convers
 }
 
 /** The same guard for an entry id, used by the attachment route. */
-export function entryIdFromParam(raw: string | null | undefined): EntryId | null {
-  if (raw === null || raw === undefined) return null;
-  const numeric = Number(raw);
-  return Number.isSafeInteger(numeric) ? (numeric as EntryId) : null;
-}
+/** The thread index: one row per conversation, the map as read model, SQLite as the record. */
+const sessions = openStore<SessionRecord>({
+  name: "sessions",
+  id: (record) => String(record.id),
+  import: readLegacyIndex,
+});
 
-/** Serialise index writes so two parallel requests cannot overwrite each other. */
-let queue: Promise<unknown> = Promise.resolve();
-function serialize<T>(work: () => Promise<T>): Promise<T> {
-  const next = queue.then(work, work);
-  queue = next.catch(() => undefined);
-  return next;
-}
-
-async function readIndex(): Promise<SessionRecord[]> {
+/** The only reader of the pre-row JSON index: its envelope is not the store's business. */
+function readLegacyIndex(): readonly SessionRecord[] {
   try {
-    const parsed = JSON.parse(await readFile(sessionsPath, "utf8")) as { sessions?: SessionRecord[] };
+    const parsed = JSON.parse(readFileSync(sessionsPath, "utf8")) as { sessions?: SessionRecord[] };
     return Array.isArray(parsed.sessions) ? parsed.sessions : [];
   } catch {
     return [];
   }
 }
 
-async function writeIndex(sessions: readonly SessionRecord[]): Promise<void> {
-  await mkdir(dirname(sessionsPath), { recursive: true });
-  const tmp = sessionsPath + ".tmp";
-  await writeFile(tmp, JSON.stringify({ sessions }, null, 2));
-  await rename(tmp, sessionsPath);
-}
-
 /** One record by numeric id, for callers that used to scan the whole index themselves. */
 export async function findSessionRecord(id: string | number): Promise<SessionRecord | undefined> {
-  const numeric = Number(id);
-  return (await readIndex()).find((session) => session.id === numeric);
+  return sessions.get(String(Number(id)));
 }
 
 function toWireSession(record: SessionRecord): WireSession {
@@ -201,19 +187,29 @@ export type SessionOrigin = {
   peer?: string;
 };
 
+let modelsFilled = false;
+let listed: { version: number; includeDeleted: boolean; value: WireSession[] } | undefined;
+
 export async function listSessions(includeDeleted = false): Promise<WireSession[]> {
-  const sessions = await readIndex();
-  // One-time migration: older records do not store a model.
-  const missing = sessions.some((session) => !session.model);
-  if (missing) {
-    const model = await resolveDefaultModel();
-    for (const session of sessions) session.model ??= model;
-    await serialize(() => writeIndex(sessions));
+  // Older records do not store a model. Backfilling once here, rather than on every read, keeps the
+  // read path a cached sort and writes the batch one time.
+  if (!modelsFilled) {
+    modelsFilled = true;
+    const missing = sessions.all().filter((session) => !session.model);
+    if (missing.length > 0) {
+      const model = await resolveDefaultModel();
+      sessions.putMany(missing.map((session) => ({ ...session, model })));
+    }
   }
-  return sessions
+  const version = sessions.version();
+  if (listed?.version === version && listed.includeDeleted === includeDeleted) return listed.value;
+  const value = sessions
+    .all()
     .filter((session) => includeDeleted || session.deletedAt === undefined)
     .toSorted((a, b) => b.updatedAt - a.updatedAt)
     .map(toWireSession);
+  listed = { version, includeDeleted, value };
+  return value;
 }
 
 /** Rename one thread. An empty title is rejected so the list never shows a blank row. */
@@ -318,8 +314,9 @@ export type PurgeDeletedResult = {
  */
 export async function purgeDeletedSessions(olderThanDays: number): Promise<PurgeDeletedResult> {
   const cutoff = Date.now() - Math.max(0, Math.floor(olderThanDays)) * 86_400_000;
-  const records = await readIndex();
-  const candidates = records.filter((record) => record.deletedAt !== undefined && record.deletedAt < cutoff);
+  const candidates = sessions
+    .all()
+    .filter((record) => record.deletedAt !== undefined && record.deletedAt < cutoff);
   const result: PurgeDeletedResult = { purged: 0, failed: [], ids: [] };
   // Threads pruned by retention already carry a summary; a manually deleted one gets one now.
   await summarizeThreadsBeforeRemoval(candidates.filter((record) => record.archivedNoteAt === undefined));
@@ -335,13 +332,7 @@ export async function purgeDeletedSessions(olderThanDays: number): Promise<Purge
       result.failed.push({ id, error: error instanceof Error ? error.message : String(error) });
     }
   }
-  if (result.ids.length > 0) {
-    const removed = new Set(result.ids);
-    await serialize(async () => {
-      const current = await readIndex();
-      await writeIndex(current.filter((record) => !removed.has(String(record.id))));
-    });
-  }
+  if (result.ids.length > 0) sessions.removeMany(result.ids);
   return result;
 }
 
@@ -372,8 +363,7 @@ export async function pruneSessions(options: PruneOptions): Promise<PruneResult>
   const olderThanDays = Math.max(1, Math.floor(options.olderThanDays));
   const cutoff = Date.now() - olderThanDays * 86_400_000;
   const active = new Set(activeIds());
-  const records = await readIndex();
-  const candidates = records.filter(
+  const candidates = sessions.all().filter(
     (record) =>
       record.deletedAt === undefined &&
       record.updatedAt < cutoff &&
@@ -415,29 +405,19 @@ export async function pruneSessions(options: PruneOptions): Promise<PruneResult>
         result.failed.push({ id, error: error instanceof Error ? error.message : String(error) });
       }
     }
-    if (removed.size > 0) {
-      await serialize(async () => {
-        const current = await readIndex();
-        await writeIndex(current.filter((record) => !removed.has(String(record.id))));
-      });
-    }
+    if (removed.size > 0) sessions.removeMany([...removed]);
     return result;
   }
 
   await summarizeThreadsBeforeRemoval(candidates);
   const now = Date.now();
-  const stamps = new Map(candidates.map((record) => [String(record.id), now]));
-  await serialize(async () => {
-    const current = await readIndex();
-    for (const record of current) {
-      const stamp = stamps.get(String(record.id));
-      if (stamp !== undefined) {
-        record.deletedAt = stamp;
-        record.archivedNoteAt = stamp;
-      }
-    }
-    await writeIndex(current);
-  });
+  const stamped = new Set(candidates.map((record) => String(record.id)));
+  sessions.putMany(
+    sessions
+      .all()
+      .filter((record) => stamped.has(String(record.id)))
+      .map((record) => ({ ...record, deletedAt: now, archivedNoteAt: now })),
+  );
   result.deleted = candidates.length;
   return result;
 }
@@ -460,13 +440,7 @@ export async function setSessionGrant(id: string, grant: "full" | null): Promise
  * cannot work and would leave a thread answering 200 with an empty transcript.
  */
 export async function removeSessionRecord(id: string): Promise<boolean> {
-  return serialize(async () => {
-    const sessions = await readIndex();
-    const remaining = sessions.filter((session) => session.id !== Number(id));
-    if (remaining.length === sessions.length) return false;
-    await writeIndex(remaining);
-    return true;
-  });
+  return sessions.remove(String(Number(id)));
 }
 
 /** Point one thread at another agent: reconfigure the conversation, then update the record. */
@@ -511,20 +485,26 @@ export async function restartSession(id: string, handoff?: string): Promise<bool
  * Which agent owns a conversation: a direct thread's own agent, or one member's conversation inside a group.
  * The `remember` tool needs this because it is shared by every conversation.
  */
+let ownership: { version: number; value: Map<string, string> } | undefined;
+
 export async function agentForConversation(conversationId: string): Promise<string | undefined> {
-  for (const record of await readIndex()) {
-    if (record.deletedAt) continue;
-    if (record.agent && String(record.id) === conversationId) return record.agent;
-    for (const [agentId, id] of Object.entries(record.room?.conversations ?? {})) {
-      if (String(id) === conversationId) return agentId;
+  // The remember tool asks this per call; a scan of every thread per remember is the kind of cost that
+  // only shows up on a home that has been in use for months.
+  const version = sessions.version();
+  if (ownership?.version !== version) {
+    const value = new Map<string, string>();
+    for (const record of sessions.all()) {
+      if (record.deletedAt) continue;
+      if (record.agent) value.set(String(record.id), record.agent);
+      for (const [agentId, id] of Object.entries(record.room?.conversations ?? {})) value.set(String(id), agentId);
     }
+    ownership = { version, value };
   }
-  return undefined;
+  return ownership.value.get(conversationId);
 }
 
 export async function findSession(id: string): Promise<SessionRecord | undefined> {
-  const numeric = Number(id);
-  return (await readIndex()).find((session) => session.id === numeric);
+  return sessions.get(String(Number(id)));
 }
 
 /**
@@ -535,24 +515,19 @@ export async function updateSessionRecord(
   id: number,
   patch: Partial<SessionRecord>,
 ): Promise<SessionRecord | null> {
-  return serialize(async () => {
-    const sessions = await readIndex();
-    const index = sessions.findIndex((session) => session.id === id);
-    if (index === -1) {
-      if (patch.id === undefined || patch.title === undefined) return null;
-      const created = patch as SessionRecord;
-      sessions.push(created);
-      await writeIndex(sessions);
-      return created;
-    }
-    const merged = { ...sessions[index], ...patch } as SessionRecord;
-    sessions[index] = merged;
-    await writeIndex(sessions);
-    return merged;
+  const updated = sessions.update(String(id), (current) => {
+    if (current) return { ...current, ...patch } as SessionRecord;
+    return patch.id === undefined || patch.title === undefined ? undefined : (patch as SessionRecord);
   });
+  return updated ?? null;
 }
 
-export { readIndex as allSessionRecords, serialize as withIndexLock, toWireSession };
+/** Every record, including soft-deleted ones: the fleet, usage and status views need all of them. */
+export async function allSessionRecords(): Promise<SessionRecord[]> {
+  return [...sessions.all()];
+}
+
+export { toWireSession };
 
 /** Agent change for one conversation: model, thinking, instructions, tools, cwd. */
 export function agentChangeOf(files: Awaited<ReturnType<typeof readAgent>>): AgentChange {
@@ -601,37 +576,29 @@ export async function createSession(
   agentId?: string,
   origin?: SessionOrigin,
 ): Promise<WireSession> {
-  // Wall-time span (measurement only): creation fans out to model resolve, agent files,
-  // the durable conversation and the JSON index. Shape and values are unchanged.
-  const createdStarted = Date.now();
   const model = await resolveDefaultModel();
   // The prompt carries the fleet preferences, and they may have been edited by hand since boot.
   await refreshPreferences().catch(() => undefined);
   const agentFiles = agentId ? await readAgent(agentId) : null;
   const agentChange: AgentChange = agentFiles ? agentChangeOf(agentFiles) : { model };
-  return serialize(async () => {
-    const conversation = await harnessInstance().createConversation(
-      { ownership: { kind: "ownerless" }, agent: agentChange },
-      context,
-    );
-    const now = Date.now();
-    const record: SessionRecord = {
-      id: conversation.id,
-      title: title?.trim() || NEW_TITLE,
-      createdAt: now,
-      updatedAt: now,
-      model: agentFiles
-        ? { provider: agentFiles.record.provider, modelId: agentFiles.record.modelId }
-        : model,
-      agent: agentFiles?.record.id,
-      ...(origin ? origin : {}),
-    };
-    const sessions = await readIndex();
-    sessions.push(record);
-    await writeIndex(sessions);
-    log.debug("io.span", { span: "sessions.create", ms: Date.now() - createdStarted });
-    return toWireSession(record);
-  });
+  const conversation = await harnessInstance().createConversation(
+    { ownership: { kind: "ownerless" }, agent: agentChange },
+    context,
+  );
+  const now = Date.now();
+  const record: SessionRecord = {
+    id: conversation.id,
+    title: title?.trim() || NEW_TITLE,
+    createdAt: now,
+    updatedAt: now,
+    model: agentFiles
+      ? { provider: agentFiles.record.provider, modelId: agentFiles.record.modelId }
+      : model,
+    agent: agentFiles?.record.id,
+    ...(origin ? origin : {}),
+  };
+  sessions.put(record);
+  return toWireSession(record);
 }
 
 export async function conversationOf(id: string): Promise<Conversation | undefined> {
@@ -863,9 +830,6 @@ export async function sendMessage(
   whenBusy: "steer" | "followUp" | "reject" = "followUp",
   options?: UserMessageOptions,
 ): Promise<{ submissionId: string } | null> {
-  // Wall-time span (measurement only): covers attachment prep, recall, submit and the index
-  // write, so the profile can split session JSON IO from the model wait that follows.
-  const sendStarted = Date.now();
   const record = await findSession(id);
   if (!record) return null;
   const conversation = await conversationOf(id);
@@ -893,22 +857,17 @@ export async function sendMessage(
   // Track only after the submission is placed: a waiter started earlier could observe the conversation
   // as already idle and clear the mark before any work began.
   void trackActivity(id);
-  const numeric = Number(id);
-  await serialize(async () => {
-    const sessions = await readIndex();
-    const index = sessions.findIndex((session) => session.id === numeric);
-    if (index === -1) return;
-    const current = sessions[index];
-    if (!current) return;
+  sessions.update(String(id), (current) => {
+    if (!current) return undefined;
+    const next = { ...current };
     // An attachment-only message has no text to name the thread after, so its first file names it.
-    if (!current.title || current.title === NEW_TITLE) {
+    if (!next.title || next.title === NEW_TITLE) {
       const source = data.text.length > 0 ? data.text : (data.files[0]?.name ?? "");
-      if (source.length > 0) current.title = source.slice(0, 48);
+      if (source.length > 0) next.title = source.slice(0, 48);
     }
-    current.updatedAt = Date.now();
-    await writeIndex(sessions);
+    next.updatedAt = Date.now();
+    return next;
   });
-  log.debug("io.span", { span: "sessions.send", ms: Date.now() - sendStarted });
   return { submissionId: String(submission.id) };
 }
 
@@ -944,7 +903,7 @@ export async function rebindAgent(agentId: string): Promise<number> {
   await refreshPreferences().catch(() => undefined);
   const change = agentChangeOf(files);
   let updated = 0;
-  for (const record of await readIndex()) {
+  for (const record of sessions.all()) {
     if (record.agent !== agentId) continue;
     const conversation = await conversationOf(String(record.id));
     if (!conversation) continue;

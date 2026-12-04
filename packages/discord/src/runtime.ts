@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { context, harnessInstance, installExtensions } from "../../core/src/harness.ts";
+import { installExtensions } from "../../core/src/harness.ts";
 import { activeIds } from "../../core/src/activity.ts";
 import { shortAge } from "../../core/src/format.ts";
-import { phaseLabel, progressLine } from "../../core/src/progress.ts";
-import { sleepBackoff } from "../../core/src/retry.ts";
+import { phaseLabel } from "../../core/src/progress.ts";
+import { awaitSubmission, botsMethods, outcomeOf, readArtifacts, retryStart, runTurn } from "../../telegram/src/chat-runtime.ts";
 import { isThinkingLevel, listAgents, readAgent, readMemory, THINKING_LEVELS } from "../../core/src/agents.ts";
 import { readConfig, updateConfig } from "../../core/src/config.ts";
 import { reloadEverything } from "../../core/src/reload.ts";
@@ -30,9 +30,7 @@ import {
 } from "../../core/src/sessions.ts";
 import { pruneSessions } from "../../core/src/sessions.ts";
 import { usageReport } from "../../core/src/usage.ts";
-import { openEventStream } from "../../core/src/stream.ts";
-import type { WireFrame, WireMsg } from "../../core/src/wire.ts";
-import { readArtifact } from "../../core/src/artifacts.ts";
+import type { WireMsg } from "../../core/src/wire.ts";
 import type { Check } from "../../core/src/verify.ts";
 import type { AttachmentDraft } from "../../core/src/attachments.ts";
 import { createDiscordToolsExtension } from "../../core/src/discord-tool.ts";
@@ -276,22 +274,13 @@ export class DiscordRuntime {
    * up yet and the identity call is the only thing standing between the bot and its socket.
    */
   private async startBotWithRetry(label: string): Promise<void> {
-    let attempt = 0;
-    while (!this.stopping && !this.handles.has(label)) {
-      attempt += 1;
-      await sleepBackoff(attempt, { capMs: 30_000 });
-      if (this.stopping) return;
-      try {
-        if (await this.startBot(label)) {
-          log.info("discord.bot_retried", { label, attempt });
-          return;
-        }
-        log.warn("discord.bot_retry", { label, attempt });
-      } catch (error) {
-        log.warn("discord.bot_retry", { label, attempt, fatal: true, ...errorFields(error) });
-        return;
-      }
-    }
+    await retryStart({
+      label,
+      logKey: "discord",
+      stopping: () => this.stopping,
+      up: () => this.handles.has(label),
+      start: () => this.startBot(label),
+    });
   }
 
   private async markHealth(label: string, ok: boolean, state: "stopped" | "connecting" | "ready", error?: string): Promise<void> {
@@ -571,79 +560,32 @@ export class DiscordRuntime {
         })
         .catch(() => undefined);
     };
-    let stopStream: (() => Promise<void>) | undefined;
     let unanswered = false;
-    const seenCalls = new Set<string>();
-    const lines: string[] = [];
-    let thinking = "";
-    let phase: string | null = null;
-    let lastStatusAt = 0;
-    let statusTimer: ReturnType<typeof setTimeout> | undefined;
-
-    const paintStatus = (force: boolean): void => {
-      const now = Date.now();
-      const text = statusText({ phase, thinking, lines });
-      const wait = editInterval - (now - lastStatusAt);
-      if (!force && wait > 0) {
-        statusTimer ??= setTimeout(() => {
-          statusTimer = undefined;
-          paintStatus(false);
-        }, wait);
-        return;
-      }
-      lastStatusAt = now;
-      void edit(text);
-    };
-
     const before = (await transcript(sessionId)).length;
-    try {
-      const conversation = await harnessInstance().conversation(Number(sessionId) as never, context);
-      if (conversation) {
-        const stream = await openEventStream(harnessInstance(), conversation.id, context, (frame: WireFrame) => {
-          if (frame.type !== "activity") return;
-          const activity = frame.activity;
-          thinking = activity.thinking ?? "";
-          phase = activity.phase;
-          for (const call of activity.calls) {
-            if (seenCalls.has(call.callId)) continue;
-            seenCalls.add(call.callId);
-            if (call.status === "done") continue;
-            lines.push(progressLine(call.name, (call.summary ?? "").slice(0, 90), " · "));
-            if (lines.length > 3) lines.shift();
-          }
-          paintStatus(false);
-        });
-        stopStream = stream.stop;
-      }
-    } catch (error) {
-      log.debug("discord.stream_unavailable", { sessionId, ...errorFields(error) });
-    }
 
     try {
-      const record = await harnessInstance().submission(Number(input.submissionId) as never, context);
-      if (!record) throw new Error("the submission disappeared");
-      const settled = await Promise.race([
-        record.wait(context),
-        new Promise<never>((_done, reject) => setTimeout(() => reject(new Error("the run did not settle within 30 minutes")), 30 * 60_000)),
-      ]);
-      unanswered = (settled as { status?: unknown }).status === "unanswered";
+      await runTurn({
+        sessionId,
+        intervalMs: editInterval,
+        separator: " · ",
+        summaryLimit: 90,
+        logKey: "discord",
+        paint: (state) => statusText(state),
+        edit: (text) => edit(text),
+        wait: async () => {
+          const settled = await awaitSubmission(input.submissionId);
+          unanswered = settled.unanswered;
+          return { ok: true, unanswered: settled.unanswered };
+        },
+      });
     } catch (error) {
-      await stopStream?.().catch(() => undefined);
       const message = error instanceof Error ? error.message : String(error);
       await edit(/abort|cancel/i.test(message) ? "stopped." : "⚠️ " + message);
       if (!/abort|cancel/i.test(message)) log.error("discord.run_failed", { sessionId, ...errorFields(error) });
       return;
     }
-    await stopStream?.().catch(() => undefined);
-    if (statusTimer) {
-      clearTimeout(statusTimer);
-      statusTimer = undefined;
-    }
 
-    const entries = await transcript(sessionId);
-    const fresh = entries.slice(before);
-    const question = [...fresh].reverse().find((entry) => entry.kind === "chat.question");
-    const answer = [...fresh].reverse().find((entry) => entry.role === "assistant" && entry.text.trim().length > 0);
+    const { question, answer, fresh } = outcomeOf(await transcript(sessionId), before, { clamp: false });
 
     if (question) {
       const data = (question.data ?? {}) as { options?: unknown; approval?: unknown };
@@ -699,22 +641,19 @@ export class DiscordRuntime {
   }
 
   private async sendArtifacts(handle: BotHandle, channelId: string, entries: WireMsg[], conversationId: number): Promise<void> {
-    for (const entry of entries) {
-      for (const artifact of entry.artifacts ?? []) {
-        const bytes = await readArtifact(String(conversationId), artifact.id);
-        if (!bytes) continue;
-        if (bytes.byteLength > 25 * 1024 * 1024) {
-          await handle.api.sendMessage(channelId, { content: "⚠️ " + artifact.name + " is larger than Discord's 25 MB upload limit.", allowed_mentions: { parse: [] } });
-          continue;
-        }
-        await handle.api
-          .sendMessage(channelId, {
-            content: "📎 " + artifact.name,
-            files: [{ name: artifact.name, data: bytes, mimeType: artifact.mimeType }],
-            allowed_mentions: { parse: [] },
-          })
-          .catch((error) => log.warn("discord.artifact_failed", { name: artifact.name, ...errorFields(error) }));
+    for (const file of await readArtifacts(conversationId, entries)) {
+      if (!file.bytes) continue;
+      if (file.bytes.byteLength > 25 * 1024 * 1024) {
+        await handle.api.sendMessage(channelId, { content: "⚠️ " + file.artifact.name + " is larger than Discord's 25 MB upload limit.", allowed_mentions: { parse: [] } });
+        continue;
       }
+      await handle.api
+        .sendMessage(channelId, {
+          content: "📎 " + file.artifact.name,
+          files: [{ name: file.artifact.name, data: file.bytes, mimeType: file.artifact.mimeType }],
+          allowed_mentions: { parse: [] },
+        })
+        .catch((error) => log.warn("discord.artifact_failed", { name: file.artifact.name, ...errorFields(error) }));
     }
   }
 
@@ -1540,37 +1479,31 @@ export class DiscordRuntime {
 
   methods(): Record<string, (params: Record<string, unknown>, connection: never) => Promise<unknown>> {
     return {
-      "bots.list": async () => ({ ...publicDiscordRegistry(this.registry), status: await this.status() }),
-      "bots.add": async (params) => this.ipcAddBot(params),
-      "bots.remove": async (params) => this.ipcRemoveBot(String(params.label ?? "")),
-      "bots.default": async (params) => {
-        this.registry = await setDefaultDiscordBot(String(params.label ?? ""));
-        return publicDiscordRegistry(this.registry);
-      },
-      "bots.enable": async (params) => {
-        const label = String(params.label ?? "");
-        this.registry = await setDiscordBotEnabled(label, true);
-        await this.startBot(label);
-        return publicDiscordRegistry(this.registry);
-      },
-      "bots.disable": async (params) => {
-        const label = String(params.label ?? "");
-        this.registry = await setDiscordBotEnabled(label, false);
-        const handle = this.handles.get(label);
-        if (handle) {
-          await handle.gateway.stop();
-          this.handles.delete(label);
-        }
-        return publicDiscordRegistry(this.registry);
-      },
-      "bots.test": async (params) => {
-        const label = String(params.label ?? this.registry.default);
-        const bot = discordBotByLabel(this.registry, label);
-        if (!bot) throw new Error("unknown Discord bot: " + label);
-        const config = await readConfig();
-        const me = await new DiscordApi({ token: bot.token, apiBase: config.discord.apiBase, label }).getMe();
-        return { label, username: me.username, id: me.id, applicationId: bot.applicationId };
-      },
+      ...botsMethods({
+        publicView: () => publicDiscordRegistry(this.registry),
+        status: () => this.status(),
+        add: (params) => this.ipcAddBot(params),
+        remove: (label) => this.ipcRemoveBot(label),
+        setDefault: async (label) => {
+          this.registry = await setDefaultDiscordBot(label);
+        },
+        enable: async (label) => {
+          this.registry = await setDiscordBotEnabled(label, true);
+          await this.startBot(label);
+        },
+        disable: async (label) => {
+          this.registry = await setDiscordBotEnabled(label, false);
+          await this.stopBot(label);
+        },
+        test: async (params) => {
+          const label = String(params.label ?? this.registry.default);
+          const bot = discordBotByLabel(this.registry, label);
+          if (!bot) throw new Error("unknown Discord bot: " + label);
+          const config = await readConfig();
+          const me = await new DiscordApi({ token: bot.token, apiBase: config.discord.apiBase, label }).getMe();
+          return { label, username: me.username, id: me.id, applicationId: bot.applicationId };
+        },
+      }),
       "discord.status": async () => this.status(),
       "discord.test": async () => {
         if (!this.users.owner) throw new Error("no owner configured");
@@ -1635,13 +1568,17 @@ export class DiscordRuntime {
   }
 
   private async ipcRemoveBot(label: string): Promise<unknown> {
-    const handle = this.handles.get(label);
-    if (handle) {
-      await handle.gateway.stop();
-      this.handles.delete(label);
-    }
+    await this.stopBot(label);
     this.registry = await removeDiscordBot(label);
     return publicDiscordRegistry(this.registry);
+  }
+
+  /** Stop one bot's gateway and forget its handle: the one sequence every caller that drops a bot needs. */
+  private async stopBot(label: string): Promise<void> {
+    const handle = this.handles.get(label);
+    if (!handle) return;
+    await handle.gateway.stop();
+    this.handles.delete(label);
   }
 }
 
