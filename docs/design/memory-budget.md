@@ -5,8 +5,9 @@ Target host: 8 GB. Gate: five agents with full tools, concurrent, peak PSS of th
 separately. They are lazy by default, so an unused server costs nothing; only a server that is mid-call, or one with
 `"lazy": false`, adds its RSS to the host total.
 
-Measured: benchmark 5/5 completed, 4.6 s wall, **247 MB peak PSS**, p95 191 MB, p50 105 MB. The harness opens at
-about 130 MB RSS on an empty database.
+Measured: benchmark 5/5 completed, 6.2 s wall, **263 MB peak PSS**, p95 259 MB, p50 121 MB. The harness opens at
+about 100 MB PSS at init and averages ~140 MB during the run; wall time follows the CPU governor, so the gate is
+peak PSS.
 
 Task per agent: eight tool rounds alternating a 300k-iteration shell loop, a 20 KiB file write, a read, and a memory
 note, then a final answer. The faux provider is paced at 1M tokens/s so the run measures memory, not streaming.

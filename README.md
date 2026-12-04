@@ -102,11 +102,13 @@ transient-proof and not retried) instead of giving up when the laptop's Wi-Fi is
 | `dura mcp list \| add \| remove \| reload \| tools \| enable \| disable \| stop` | Global MCP servers (stdio) available to every agent; lazy by default |
 | `dura monitor [--json] [--read-only]` | Fleet TUI |
 | `dura usage` / `memory` / `schedule` / `storage` / `vault` | Reports and data |
+| `dura learn [thread\|prefs\|sweep\|suggest]` | Distill threads into preferences, memory and lessons |
 | `dura config get \| set \| edit \| validate` | config.json |
 | `dura service install \| uninstall \| status` | systemd user unit |
 | `dura sudo install \| uninstall \| status` | Privileged maintenance: exact sudoers rules for the detected OS |
 | `dura tune status \| apply --yes` | zram/sysctl report; applies only values still at kernel defaults |
 | `dura migrate` | Copy an older data directory into DURA_HOME |
+| `dura update` | Update the pi packages and reload tools |
 | `dura doctor` | Diagnostics, without making model calls |
 | `dura telegram whoami \| test` | Bot identity and owner self-test |
 | `dura bench` | Five-agent memory benchmark |
@@ -389,16 +391,17 @@ dura provider default opencode-go deepseek-v4.1-flash
 ## Memory and performance
 
 The design target is an **8 GB host** with five agents running full tools concurrently, under a 2 GB daemon cap.
-The measured budget is five agents running full tools concurrently under 2 GB. The daemon opens at ~130 MB RSS;
-the benchmark runs the same scripted complex task in five conversations at once — a CPU-bound shell loop, a 20 KiB
-file write and read, and a memory note, over eight tool rounds each — with the faux provider. It samples PSS for
-the daemon and every descendant every 100 ms.
+The measured budget is five agents running full tools concurrently under 2 GB. The daemon opens at ~100 MB PSS
+init and averages ~140 MB during the run; the benchmark runs the same scripted complex task in five conversations
+at once — a CPU-bound shell loop, a 20 KiB file write and read, and a memory note, over eight tool rounds each —
+with the faux provider. It samples PSS for the daemon and every descendant every 100 ms.
 
 | Run | Completed | Wall | Peak PSS | p95 | p50 | Gate |
 | --- | --- | --- | --- | --- | --- | --- |
-| `npm run bench` | **5/5** | 4.6 s | **242 MB** | 192 MB | 102 MB | < 2048 MB |
+| `npm run bench` | **5/5** | 6.2 s | **263 MB** | 259 MB | 121 MB | < 2048 MB |
 
-*This run used the offline faux provider; see the caveat at the end of this README.*
+*This run used the offline faux provider; wall time follows the host's CPU governor, so the gate is PSS. See the
+caveat at the end of this README.*
 
 Levers: a five-slot run semaphore with a bounded queue; harness retention (progress 80 ms / output 120 ms, context
 60 s); the code-mode sandbox capped at 256 MB; one Chromium that closes after 15 idle minutes; watchers only for
@@ -414,7 +417,7 @@ swappiness 150.
 `cmd/mem-integrator` is a standalone stdio/unix-socket helper for small devices, not a daemon dependency: it
 appends a memory line with exact dedupe (`sync`) and answers substring recall (`recall`). It is the former Rust
 integrator ported to Go — 144 lines against 289 — with a per-file index and append handle that replaces the old
-whole-file read on every sync. Measured at 20,000 lines: 6,775 ms → 18 ms (376x).
+whole-file read on every sync. Measured at 20,000 syncs, Rust → Go: 6,775 ms → 18 ms (376x).
 
 Protocol is newline JSON on stdio, or `--socket PATH`: `{"id":1,"op":"ping"}`,
 `{"id":2,"op":"sync","file":"…","line":"- fact"}`, `{"id":3,"op":"recall","file":"…","query":"fact","limit":5}`.
@@ -432,7 +435,7 @@ refused by the `branch-guard` workflow. Details, the definition of "tested" and 
 
 ```bash
 npm run check     # tsc + language lint
-npm run e2e       # forty-three scenarios, offline
+npm run e2e       # forty-four scenarios, offline
 npm run bench     # the five-agent memory gate
 npm run bench:mem # Go memory sidecar: protocol + 100x sync gate
 npm run bench:loc # line budget ratchet: total plus per-area ceilings
@@ -446,12 +449,12 @@ The E2E harness starts a real daemon in a temporary home with the faux provider 
 Discord REST + Gateway server; it injects platform events and inspects the resulting messages, edits, callbacks,
 files and SQLite state. Scenarios: `bot-pairing`, `bot-token-connect`, `chat-exclusive`, `command-scopes`,
 `discord-chat`, `discord-init`, `discord-moderation`, `discord-question`, `discord-sudo`, `discord-thread`,
-`discord-tool`, `discord-verify`, `init-wizard`, `mcp-global`, `memory-tool`, `orchestrator-claim`,
+`discord-tool`, `discord-verify`, `init-wizard`, `learning`, `mcp-global`, `memory-tool`, `orchestrator-claim`,
 `orchestrator-claim-approval`, `orchestrator-docs`, `orchestrator-repo`, `provider-catalog`, `retention`,
 `sudo-cleanup`, `sudo-deny`, `sudo-detect`, `sudo-not-installed`, `sudo-run-fixed`, `telegram-admin-commands`,
 `telegram-chat`, `telegram-cold-boot`, `telegram-delivery-recovery`, `telegram-orchestrator`, `telegram-plan`,
 `telegram-progress`,
-`telegram-question`, `telegram-question-followup`, `telegram-restart-notice`, `telegram-restart-notice-crash`,
+`telegram-question`, `telegram-question-followup`, `telegram-restart-crash`, `telegram-restart-notice`,
 `telegram-steer`, `telegram-stop`, `telegram-typing`, `thread-prune`, `tui-json`, `verify`.
 `verify` is also tested against the real Telegram API on this machine: bot @samriobot,
 opencode-go, a live agent answer in ~2.8 s.
