@@ -2,8 +2,8 @@
 /**
  * Line budget gate.
  *
- * Counts every TypeScript, JavaScript and Rust file in the working tree, not the index: a file the
- * work deleted in the tree is still in git's index, and a budget that counted it would charge for
+ * Counts every TypeScript, JavaScript, Go and Rust file in the working tree, not the index: a file
+ * the work deleted in the tree is still in git's index, and a budget that counted it would charge for
  * code nobody can read. Per-area totals show where the budget is spent, so a number that grows in one
  * area cannot hide behind a number that shrank in another.
  *
@@ -13,7 +13,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 const TARGET = 17_291;
-const EXTENSIONS = /\.(ts|mjs|js|rs)$/;
+const EXTENSIONS = /\.(ts|mjs|js|go|rs)$/;
 const SKIP = new Set(["node_modules", ".git", "data", "dist", ".pi", "target"]);
 
 const AREAS = [
@@ -22,7 +22,7 @@ const AREAS = [
   ["discord", /^packages\/discord\//],
   ["cli", /^packages\/cli\//],
   ["scripts", /^scripts\//],
-  ["crates", /^crates\//],
+  ["go", /^cmd\//],
   ["deploy", /^deploy\//],
   ["root", /^[^/]+$/],
 ];

@@ -422,6 +422,7 @@ refused by the `branch-guard` workflow. Details, the definition of "tested" and 
 npm run check     # tsc + language lint
 npm run e2e       # forty-three scenarios, offline
 npm run bench     # the five-agent memory gate
+npm run bench:mem # Go memory sidecar: protocol + 100x sync gate
 ```
 
 The E2E harness starts a real daemon in a temporary home with the faux provider and a fake Bot API **or** a fake

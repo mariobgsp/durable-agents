@@ -17,7 +17,8 @@
     "e2e:real": "node scripts/e2e/run.mjs --real",
     "bench": "node scripts/bench/five-agents.mjs",
     "bench:store": "node scripts/bench/store.mjs",
-    "bench:loc": "node scripts/bench/loc.mjs"
+    "bench:loc": "node scripts/bench/loc.mjs",
+    "bench:mem": "node scripts/bench/mem-integrator.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.5",
