@@ -111,8 +111,6 @@ export async function providerStatus(): Promise<
   for (const id of KNOWN_PROVIDERS) {
     // Wall-time span (measurement only): the model list is the only network wait in
     // provider screens, so the profile can split LLM API wait from local IO.
-    const started = Date.now();
-    try {
     let configured = false;
     let source: string | null = null;
     try {
@@ -132,9 +130,6 @@ export async function providerStatus(): Promise<
       ids = [];
     }
     rows.push({ id, configured, source, models: ids });
-    } finally {
-      log.debug("io.span", { span: "models.list", provider: id, ms: Date.now() - started });
-    }
   }
   return rows;
 }
